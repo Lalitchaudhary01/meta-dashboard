@@ -1,26 +1,164 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  color-scheme: light;
+
+  --background: #F8FAFC;
+  --foreground: #111827;
+  --card: #FFFFFF;
+  --card-foreground: #111827;
+  --popover: #FFFFFF;
+  --popover-foreground: #111827;
+
+  --sidebar: #FFFFFF;
+  --sidebar-foreground: #111827;
+  --sidebar-muted: #64748B;
+  --sidebar-border: #EAECEF;
+  --sidebar-accent: #ECFDF5;
+  --sidebar-accent-foreground: #15803D;
+
+  --primary: #16A36A;
+  --primary-foreground: #FFFFFF;
+  --primary-light: #ECFDF5;
+  --primary-light-foreground: #15803D;
+
+  --secondary: #F4F6F8;
+  --secondary-foreground: #1E293B;
+  --muted: #F1F5F9;
+  --muted-foreground: #64748B;
+  --text-tertiary: #94A3B8;
+  --accent: #F4F6F8;
+  --accent-foreground: #111827;
+
+  --border: #EAECEF;
+  --input: #E2E6EC;
+  --ring: #16A36A;
+
+  --success: #16A36A;
+  --success-soft: #ECFDF5;
+  --warning: #F59E0B;
+  --warning-soft: #FEF3C7;
+  --danger: #EF4444;
+  --danger-soft: #FEF2F2;
+
+  --chart-sent: #16A36A;
+  --chart-delivered: #3B82F6;
+  --chart-read: #6366F1;
+  --chart-scheduled: #F59E0B;
+  --chart-grid: #EEF1F5;
+}
+
+.dark {
+  color-scheme: dark;
+
+  --background: #0A0D12;
+  --foreground: #F3F4F6;
+  --card: #0F131A;
+  --card-foreground: #F3F4F6;
+  --popover: #131821;
+  --popover-foreground: #F3F4F6;
+
+  --sidebar: #0D1117;
+  --sidebar-foreground: #F3F4F6;
+  --sidebar-muted: #94A3B8;
+  --sidebar-border: #1B222E;
+  --sidebar-accent: rgba(22, 163, 106, 0.14);
+  --sidebar-accent-foreground: #34D399;
+
+  --primary: #16A36A;
+  --primary-foreground: #FFFFFF;
+  --primary-light: rgba(22, 163, 106, 0.14);
+  --primary-light-foreground: #34D399;
+
+  --secondary: #161C26;
+  --secondary-foreground: #E2E8F0;
+  --muted: #161C26;
+  --muted-foreground: #94A3B8;
+  --text-tertiary: #64748B;
+  --accent: #161C26;
+  --accent-foreground: #F8FAFC;
+
+  --border: #1B222E;
+  --input: #232B38;
+  --ring: #22C55E;
+
+  --success: #22C55E;
+  --success-soft: rgba(22, 163, 106, 0.15);
+  --warning: #FBBF24;
+  --warning-soft: rgba(245, 158, 11, 0.15);
+  --danger: #F87171;
+  --danger-soft: rgba(239, 68, 68, 0.15);
+
+  --chart-sent: #22C55E;
+  --chart-delivered: #60A5FA;
+  --chart-read: #818CF8;
+  --chart-scheduled: #FBBF24;
+  --chart-grid: #1B222E;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-muted: var(--sidebar-muted);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-light: var(--primary-light);
+  --color-primary-light-foreground: var(--primary-light-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-tertiary: var(--text-tertiary);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+* {
+  border-color: var(--border);
+}
+
+html {
+  font-family: var(--font-sans);
+  scrollbar-color: color-mix(in srgb, var(--text-tertiary) 35%, transparent) transparent;
 }
 
 body {
-  background: var(--background);
+  background-color: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Prevent page scroll chaining when modal dialogs are open */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
