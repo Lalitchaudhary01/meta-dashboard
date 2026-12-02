@@ -19,7 +19,7 @@ import type { WorkspaceProfileSettings } from "@/types/settings";
 
 interface WorkspaceProfileFormProps {
   profile: WorkspaceProfileSettings;
-  onSave: (next: WorkspaceProfileSettings) => void;
+  onSave: (next: WorkspaceProfileSettings) => Promise<void> | void;
 }
 
 export function WorkspaceProfileForm({
@@ -94,8 +94,8 @@ export function WorkspaceProfileForm({
     setLogoDirty(false);
   };
 
-  const onSubmit = (values: WorkspaceProfileFormValues) => {
-    onSave({
+  const onSubmit = async (values: WorkspaceProfileFormValues) => {
+    await onSave({
       ...values,
       logoDataUrl: logoPreview,
     });

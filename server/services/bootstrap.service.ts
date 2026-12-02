@@ -1,4 +1,7 @@
-import type { AuthSessionContext } from "@/lib/auth";
+import type {
+  AuthSessionContext,
+  SessionOrganizationSummary,
+} from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import {
   loadAuditLogsForOrg,
@@ -32,6 +35,7 @@ export interface WorkspaceBootstrapPayload {
   organizationName: string;
   workspaceId: string;
   permissions: string[];
+  memberships: SessionOrganizationSummary[];
   state: CrmStoreState;
 }
 
@@ -81,6 +85,7 @@ export async function loadWorkspaceBootstrap(
     organizationName: ctx.organizationName,
     workspaceId: ctx.workspaceId,
     permissions: ctx.permissions,
+    memberships: ctx.memberships,
     state: {
       contacts,
       groups,

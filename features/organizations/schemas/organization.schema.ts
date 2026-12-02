@@ -68,3 +68,4 @@ export type InviteOrganizationMemberInput = z.infer<
 >;
 export type AcceptInvitationInput = z.infer<typeof acceptInvitationSchema>;
 export type RejectInvitationInput = z.infer<typeof rejectInvitationSchema>;
+

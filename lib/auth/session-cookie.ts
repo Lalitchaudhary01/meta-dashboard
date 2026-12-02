@@ -58,3 +58,4 @@ export function clampSessionTimeoutMinutes(timeoutMinutes?: number | null): numb
   }
   return Math.min(Math.max(Math.round(timeoutMinutes), 15), 60 * 24 * 30);
 }
+

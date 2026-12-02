@@ -1,24 +1,39 @@
-import { Worker } from "bullmq";
+import { UnrecoverableError, Worker } from "bullmq";
 
 import { prisma } from "@/lib/prisma";
+import {
+  processCampaignLaunchJob,
+  processCampaignRecipientJob,
+} from "@/server/queue/campaign-execution.service";
 import {
   getRedisConnection,
   isRedisConfigured,
   QUEUE_NAMES,
 } from "@/server/queue";
 import {
+  applyMetaStatusWebhookUpdate,
+  processInboundWebhookMessage,
+  sendWhatsAppLocationMessage,
+  sendWhatsAppMediaMessage,
   sendWhatsAppTemplateMessage,
   sendWhatsAppTextMessage,
-} from "@/server/integrations/meta-whatsapp.service";
+  type MetaWebhookInboundMessage,
+  type MetaWebhookStatusEvent,
+} from "@/server/integrations/whatsapp";
 
 export interface MetaWebhookStatusPayload {
   organizationId: string;
+  eventId?: string;
   externalEventId: string;
-  metaMessageId: string;
-  status: "SENT" | "DELIVERED" | "READ" | "FAILED";
-  timestampIso?: string;
-  errorCode?: string;
-  errorMessage?: string;
+  statusEvent: MetaWebhookStatusEvent;
+}
+
+export interface MetaWebhookInboundPayload {
+  organizationId: string;
+  whatsappAccountId: string;
+  eventId?: string;
+  contactName?: string;
+  message: MetaWebhookInboundMessage;
 }
 
 /**
@@ -58,6 +73,226 @@ export async function recordAndCheckDuplicateWebhookEvent(params: {
   });
 
   return { duplicate: false, eventId: created.id };
+}
+
+/**
+ * Atomically claims an outbound QUEUED message -> PROCESSING, invokes Meta Cloud API,
+ * and updates real SENT or FAILED state (never assuming delivery).
+ */
+export async function processOutboundMessageJob(params: {
+  messageId: string;
+  isFinalAttempt?: boolean;
+  throwOnRetryable?: boolean;
+}): Promise<{
+  status: "PROCESSING" | "SENT" | "FAILED" | "SKIPPED";
+  metaMessageId?: string;
+  error?: string;
+  retryable?: boolean;
+}> {
+  const claim = await prisma.message.updateMany({
+    where: {
+      id: params.messageId,
+      status: { in: ["QUEUED"] },
+    },
+    data: { status: "PROCESSING" },
+  });
+
+  if (claim.count === 0) {
+    return { status: "SKIPPED" };
+  }
+
+  await prisma.messageStatusEvent.create({
+    data: {
+      messageId: params.messageId,
+      status: "PROCESSING",
+      rawTimestamp: new Date(),
+    },
+  });
+
+  const msg = await prisma.message.findUnique({
+    where: { id: params.messageId },
+    include: {
+      contact: true,
+      template: true,
+      attachments: true,
+      replyTo: { select: { metaMessageId: true } },
+    },
+  });
+
+  if (!msg || !msg.contact) {
+    await prisma.message.update({
+      where: { id: params.messageId },
+      data: {
+        status: "FAILED",
+        errorCode: "INVALID_MESSAGE",
+        errorMessage: "Message or recipient contact no longer exists.",
+      },
+    });
+    return { status: "FAILED", error: "Message or contact not found.", retryable: false };
+  }
+
+  if (!msg.whatsappAccountId) {
+    const errText =
+      "No connected WhatsApp Business Account is linked to this conversation.";
+    await prisma.$transaction([
+      prisma.message.update({
+        where: { id: msg.id },
+        data: {
+          status: "FAILED",
+          errorCode: "NOT_CONFIGURED",
+          errorMessage: errText,
+        },
+      }),
+      prisma.messageStatusEvent.create({
+        data: {
+          messageId: msg.id,
+          status: "FAILED",
+          rawTimestamp: new Date(),
+          errorCode: "NOT_CONFIGURED",
+          errorMessage: errText,
+        },
+      }),
+    ]);
+    return { status: "FAILED", error: errText, retryable: false };
+  }
+
+  let delivery;
+  if (msg.type === "TEMPLATE" && msg.template) {
+    const interactive = (msg.interactivePayload ?? {}) as {
+      bodyParameters?: string[];
+    };
+    delivery = await sendWhatsAppTemplateMessage({
+      organizationId: msg.organizationId,
+      whatsappAccountId: msg.whatsappAccountId,
+      toNormalizedPhone: msg.contact.normalizedPhoneNumber,
+      templateName: msg.template.name,
+      languageCode: msg.template.language,
+      bodyParameters: Array.isArray(interactive.bodyParameters)
+        ? interactive.bodyParameters
+        : undefined,
+    });
+  } else if (
+    msg.type === "IMAGE" ||
+    msg.type === "VIDEO" ||
+    msg.type === "AUDIO" ||
+    msg.type === "DOCUMENT"
+  ) {
+    const att = msg.attachments[0];
+    const mediaTypeMap = {
+      IMAGE: "image",
+      VIDEO: "video",
+      AUDIO: "audio",
+      DOCUMENT: "document",
+    } as const;
+    const interactive = (msg.interactivePayload ?? {}) as {
+      mediaUrl?: string;
+      mediaId?: string;
+    };
+    const mediaUrl = interactive.mediaUrl ?? att?.storageKey;
+    delivery = await sendWhatsAppMediaMessage({
+      organizationId: msg.organizationId,
+      whatsappAccountId: msg.whatsappAccountId,
+      toNormalizedPhone: msg.contact.normalizedPhoneNumber,
+      mediaType: mediaTypeMap[msg.type],
+      mediaUrl: mediaUrl && mediaUrl.startsWith("http") ? mediaUrl : undefined,
+      mediaId: interactive.mediaId,
+      caption: att?.caption ?? undefined,
+      filename: att?.fileName,
+      replyToMetaMessageId: msg.replyTo?.metaMessageId ?? undefined,
+    });
+  } else if (msg.type === "LOCATION" && msg.interactivePayload) {
+    const loc = msg.interactivePayload as {
+      latitude: number;
+      longitude: number;
+      name?: string;
+      address?: string;
+    };
+    delivery = await sendWhatsAppLocationMessage({
+      organizationId: msg.organizationId,
+      whatsappAccountId: msg.whatsappAccountId,
+      toNormalizedPhone: msg.contact.normalizedPhoneNumber,
+      location: loc,
+      replyToMetaMessageId: msg.replyTo?.metaMessageId ?? undefined,
+    });
+  } else {
+    delivery = await sendWhatsAppTextMessage({
+      organizationId: msg.organizationId,
+      whatsappAccountId: msg.whatsappAccountId,
+      toNormalizedPhone: msg.contact.normalizedPhoneNumber,
+      body: msg.content,
+      replyToMetaMessageId: msg.replyTo?.metaMessageId ?? undefined,
+    });
+  }
+
+  if (delivery.configured && !delivery.error && delivery.metaMessageId) {
+    const sentAt = new Date();
+    await prisma.$transaction([
+      prisma.message.update({
+        where: { id: msg.id },
+        data: {
+          status: "SENT",
+          sentAt,
+          metaMessageId: delivery.metaMessageId,
+          errorCode: null,
+          errorMessage: null,
+        },
+      }),
+      prisma.messageStatusEvent.create({
+        data: {
+          messageId: msg.id,
+          status: "SENT",
+          rawTimestamp: sentAt,
+        },
+      }),
+    ]);
+    return { status: "SENT", metaMessageId: delivery.metaMessageId };
+  }
+
+  // Transient retryable error while worker attempts remain -> leave reset to QUEUED for BullMQ backoff retry
+  if (delivery.retryable && params.throwOnRetryable && !params.isFinalAttempt) {
+    await prisma.message.update({
+      where: { id: msg.id },
+      data: {
+        status: "QUEUED",
+        errorCode: delivery.errorCode ?? "TRANSIENT",
+        errorMessage: delivery.error ?? "Transient Meta API error; retrying.",
+      },
+    });
+    throw new Error(delivery.error ?? "Transient Meta Cloud API failure");
+  }
+
+  const failedAt = new Date();
+  const errorMessage =
+    delivery.error ?? "Meta Cloud API did not return a message ID.";
+  await prisma.$transaction([
+    prisma.message.update({
+      where: { id: msg.id },
+      data: {
+        status: "FAILED",
+        errorCode: delivery.errorCode ?? "PROVIDER_ERROR",
+        errorMessage,
+      },
+    }),
+    prisma.messageStatusEvent.create({
+      data: {
+        messageId: msg.id,
+        status: "FAILED",
+        rawTimestamp: failedAt,
+        errorCode: delivery.errorCode ?? "PROVIDER_ERROR",
+        errorMessage,
+      },
+    }),
+  ]);
+
+  if (!delivery.retryable && params.throwOnRetryable) {
+    throw new UnrecoverableError(errorMessage);
+  }
+
+  return {
+    status: "FAILED",
+    error: errorMessage,
+    retryable: delivery.retryable,
+  };
 }
 
 /**
@@ -111,7 +346,7 @@ export async function processScheduledMessageIdempotently(
           body: scheduled.content,
         });
 
-  if (!result.configured || result.error) {
+  if (!result.configured || result.error || !result.metaMessageId) {
     await prisma.scheduledMessage.update({
       where: { id: scheduledMessageId },
       data: {
@@ -133,45 +368,11 @@ export async function processScheduledMessageIdempotently(
 export async function processMessageStatusUpdate(
   payload: MetaWebhookStatusPayload
 ): Promise<void> {
-  const message = await prisma.message.findFirst({
-    where: {
-      organizationId: payload.organizationId,
-      metaMessageId: payload.metaMessageId,
-    },
+  await applyMetaStatusWebhookUpdate({
+    organizationId: payload.organizationId,
+    eventId: payload.eventId,
+    statusEvent: payload.statusEvent,
   });
-
-  if (!message) return;
-
-  const eventTime = payload.timestampIso
-    ? new Date(payload.timestampIso)
-    : new Date();
-
-  await prisma.$transaction([
-    prisma.message.update({
-      where: { id: message.id },
-      data: {
-        status: payload.status,
-        sentAt:
-          payload.status === "SENT" && !message.sentAt
-            ? eventTime
-            : message.sentAt,
-        deliveredAt:
-          payload.status === "DELIVERED" ? eventTime : message.deliveredAt,
-        readAt: payload.status === "READ" ? eventTime : message.readAt,
-        errorCode: payload.errorCode ?? message.errorCode,
-        errorMessage: payload.errorMessage ?? message.errorMessage,
-      },
-    }),
-    prisma.messageStatusEvent.create({
-      data: {
-        messageId: message.id,
-        status: payload.status,
-        rawTimestamp: eventTime,
-        errorCode: payload.errorCode,
-        errorMessage: payload.errorMessage,
-      },
-    }),
-  ]);
 }
 
 export function startBackgroundWorkers(): Worker[] {
@@ -180,12 +381,33 @@ export function startBackgroundWorkers(): Worker[] {
   }
   const connection = getRedisConnection();
 
+  const outboundWorker = new Worker<{ messageId: string }>(
+    QUEUE_NAMES.OUTBOUND_MESSAGES,
+    async (job) => {
+      const maxAttempts = job.opts.attempts ?? 5;
+      await processOutboundMessageJob({
+        messageId: job.data.messageId,
+        isFinalAttempt: job.attemptsMade + 1 >= maxAttempts,
+        throwOnRetryable: true,
+      });
+    },
+    { connection, limiter: { max: 50, duration: 1000 } }
+  );
+
   const scheduledWorker = new Worker<{ scheduledMessageId: string }>(
     QUEUE_NAMES.SCHEDULED_MESSAGES,
     async (job) => {
       await processScheduledMessageIdempotently(job.data.scheduledMessageId);
     },
     { connection, limiter: { max: 25, duration: 1000 } }
+  );
+
+  const inboundWebhookWorker = new Worker<MetaWebhookInboundPayload>(
+    QUEUE_NAMES.WEBHOOKS,
+    async (job) => {
+      await processInboundWebhookMessage(job.data);
+    },
+    { connection, limiter: { max: 100, duration: 1000 } }
   );
 
   const statusWorker = new Worker<MetaWebhookStatusPayload>(
@@ -199,41 +421,34 @@ export function startBackgroundWorkers(): Worker[] {
   const campaignWorker = new Worker<{ campaignId: string }>(
     QUEUE_NAMES.CAMPAIGNS,
     async (job) => {
-      const campaign = await prisma.campaign.findUnique({
-        where: { id: job.data.campaignId },
-        include: {
-          template: true,
-          recipients: { where: { status: "QUEUED" }, take: 100 },
-        },
+      await processCampaignLaunchJob({ campaignId: job.data.campaignId });
+    },
+    { connection, limiter: { max: 10, duration: 1000 } }
+  );
+
+  const campaignMessagesWorker = new Worker<{
+    campaignId: string;
+    recipientId: string;
+  }>(
+    QUEUE_NAMES.CAMPAIGN_MESSAGES,
+    async (job) => {
+      const maxAttempts = job.opts.attempts ?? 5;
+      await processCampaignRecipientJob({
+        campaignId: job.data.campaignId,
+        recipientId: job.data.recipientId,
+        isFinalAttempt: job.attemptsMade + 1 >= maxAttempts,
+        throwOnRetryable: true,
       });
-      if (!campaign || !campaign.whatsappAccountId || !campaign.template) {
-        return;
-      }
-
-      for (const recipient of campaign.recipients) {
-        const res = await sendWhatsAppTemplateMessage({
-          organizationId: campaign.organizationId,
-          whatsappAccountId: campaign.whatsappAccountId,
-          toNormalizedPhone: recipient.phoneNumber,
-          templateName: campaign.template.name,
-          languageCode: campaign.template.language,
-        });
-
-        await prisma.campaignRecipient.update({
-          where: { id: recipient.id },
-          data: res.error
-            ? { status: "FAILED", failedAt: new Date(), errorMessage: res.error }
-            : {
-                status: "SENT",
-                sentAt: new Date(),
-                metaMessageId: res.metaMessageId,
-              },
-        });
-      }
     },
     { connection, limiter: { max: 20, duration: 1000 } }
   );
 
-  return [scheduledWorker, statusWorker, campaignWorker];
+  return [
+    outboundWorker,
+    scheduledWorker,
+    inboundWebhookWorker,
+    statusWorker,
+    campaignWorker,
+    campaignMessagesWorker,
+  ];
 }
-

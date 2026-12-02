@@ -5,7 +5,14 @@ import { z } from "zod";
 
 import { recordActivityLog, runAuthenticatedAction } from "@/lib/auth";
 import { generateSecureToken, sha256Hex } from "@/lib/auth/encryption";
+import { isAdminRoleName } from "@/lib/permissions";
 import { prisma } from "@/lib/prisma";
+import {
+  canAssignTargetRole,
+  inviteMemberToOrganization,
+  removeOrganizationMember,
+} from "@/features/organizations/services/organization.service";
+import { countActiveAdminMembersExcluding } from "@/features/organizations/repositories/organization.repository";
 import { inviteMemberSchema } from "../schemas/team.schema";
 
 const updateMemberSchema = z.object({
@@ -28,57 +35,96 @@ const memberIdSchema = z.object({
 });
 
 export async function inviteMemberAction(input: unknown) {
-  return runAuthenticatedAction({
+  const res = await runAuthenticatedAction({
     permission: "team.invite",
     schema: inviteMemberSchema,
     input,
+    rateLimitKey: "team:invite",
+    maxRequestsPerMinute: 30,
     handler: async (ctx, parsed) => {
-      const role = await prisma.role.findFirst({
-        where: { id: parsed.roleId, organizationId: ctx.organizationId },
-      });
-      if (!role) {
-        throw new Error("Selected role does not belong to this organization.");
-      }
+      return inviteMemberToOrganization(ctx, parsed);
+    },
+  });
+  if (res.success) {
+    revalidatePath("/dashboard/team");
+  }
+  return res;
+}
 
-      const emailLower = parsed.email.toLowerCase();
-      const existingMember = await prisma.organizationMember.findFirst({
+export async function resendInvitationAction(input: unknown) {
+  return runAuthenticatedAction({
+    permission: "team.invite",
+    schema: memberIdSchema,
+    input,
+    rateLimitKey: "team:resend_invite",
+    maxRequestsPerMinute: 20,
+    handler: async (ctx, parsed) => {
+      const invId = parsed.id.startsWith("inv:")
+        ? parsed.id.slice(4)
+        : parsed.id;
+      const existing = await prisma.invitation.findFirst({
         where: {
+          id: invId,
           organizationId: ctx.organizationId,
-          user: { email: emailLower },
+          status: { in: ["PENDING", "EXPIRED"] },
         },
-        select: { id: true },
+        include: { role: { select: { name: true } } },
       });
-      if (existingMember) {
-        throw new Error("A member with this email is already in the workspace.");
+      if (!existing) {
+        throw new Error("Pending invitation not found in this organization.");
       }
 
-      const rawInviteToken = generateSecureToken("inv");
-      const invitation = await prisma.invitation.create({
+      const rawToken = generateSecureToken("inv");
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      await prisma.invitation.update({
+        where: { id: existing.id },
         data: {
-          organizationId: ctx.organizationId,
-          email: emailLower,
-          roleId: role.id,
-          department: parsed.department,
-          message: parsed.invitationMessage || null,
-          tokenHash: sha256Hex(rawInviteToken),
-          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-          invitedById: ctx.userId,
+          status: "PENDING",
+          tokenHash: sha256Hex(rawToken),
+          expiresAt,
         },
       });
+
+      const appUrl = (
+        process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000"
+      ).replace(/\/$/, "");
+      const inviteUrl = `${appUrl}/invite/${encodeURIComponent(rawToken)}`;
+
+      if (process.env.INVITATION_WEBHOOK_URL) {
+        void fetch(process.env.INVITATION_WEBHOOK_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "organization_invitation_resend",
+            email: existing.email,
+            organizationName: ctx.organizationName,
+            roleName: existing.role.name,
+            inviteUrl,
+            expiresAt: expiresAt.toISOString(),
+          }),
+        }).catch(() => {});
+      } else if (process.env.NODE_ENV !== "production") {
+        console.info(
+          `[ConnectFlow Invite Resent] Invitation URL for ${existing.email}: ${inviteUrl}`
+        );
+      }
 
       await recordActivityLog(ctx, {
         module: "Team Members",
         category: "Team Management",
-        action: "CREATED",
+        action: "SENT",
         entityType: "Invitation",
-        entityId: invitation.id,
-        affectedResource: emailLower,
-        description: `Invited ${emailLower} with role ${role.name}`,
+        entityId: existing.id,
+        affectedResource: existing.email,
+        description: `Resent invitation to ${existing.email}`,
         isSecurityEvent: true,
       });
 
       revalidatePath("/dashboard/team");
-      return { id: invitation.id };
+      return {
+        id: existing.id,
+        inviteUrl: process.env.NODE_ENV !== "production" ? inviteUrl : undefined,
+      };
     },
   });
 }
@@ -91,12 +137,68 @@ export async function updateMemberAction(input: unknown) {
     handler: async (ctx, parsed) => {
       const member = await prisma.organizationMember.findFirst({
         where: { id: parsed.memberId, organizationId: ctx.organizationId },
+        include: {
+          userRoles: { include: { role: { select: { id: true, name: true } } } },
+        },
       });
       if (!member) {
-        throw new Error("Team member not found.");
+        throw new Error("Team member not found in this organization.");
       }
-      if (member.userId === ctx.userId && parsed.status === "SUSPENDED") {
-        throw new Error("You cannot suspend your own active Admin account.");
+
+      const targetCurrentlyAdmin = member.userRoles.some((ur) =>
+        isAdminRoleName(ur.role.name)
+      );
+      const actorIsAdmin = ctx.roleNames.some(isAdminRoleName);
+
+      if (targetCurrentlyAdmin && !actorIsAdmin) {
+        throw new Error("Only an ADMIN can modify another ADMIN member.");
+      }
+
+      if (
+        member.userId === ctx.userId &&
+        (parsed.status === "SUSPENDED" || parsed.status === "INACTIVE")
+      ) {
+        throw new Error("You cannot suspend or deactivate your own active session.");
+      }
+
+      if (member.userId === ctx.userId && parsed.roleId) {
+        throw new Error("You cannot change your own active role.");
+      }
+
+      let validTargetRole: { id: string; name: string } | null = null;
+      if (parsed.roleId) {
+        validTargetRole = await prisma.role.findFirst({
+          where: { id: parsed.roleId, organizationId: ctx.organizationId },
+          select: { id: true, name: true },
+        });
+        if (!validTargetRole) {
+          throw new Error("Target role does not belong to this organization.");
+        }
+        if (
+          !canAssignTargetRole({
+            actorRoleNames: ctx.roleNames,
+            targetRoleName: validTargetRole.name,
+          })
+        ) {
+          throw new Error("Only an organization ADMIN can assign the ADMIN role.");
+        }
+      }
+
+      const losesAdminStatus =
+        targetCurrentlyAdmin &&
+        ((parsed.status !== undefined && parsed.status !== "ACTIVE") ||
+          (validTargetRole !== null && !isAdminRoleName(validTargetRole.name)));
+
+      if (losesAdminStatus) {
+        const remainingAdmins = await countActiveAdminMembersExcluding(
+          ctx.organizationId,
+          member.id
+        );
+        if (remainingAdmins === 0) {
+          throw new Error(
+            "Cannot remove or demote the last active ADMIN in the organization."
+          );
+        }
       }
 
       await prisma.$transaction(async (tx) => {
@@ -113,17 +215,10 @@ export async function updateMemberAction(input: unknown) {
             status: parsed.status ?? member.status,
           },
         });
-        if (parsed.roleId && member.userId !== ctx.userId) {
-          const validRole = await tx.role.findFirst({
-            where: { id: parsed.roleId, organizationId: ctx.organizationId },
-            select: { id: true },
-          });
-          if (!validRole) {
-            throw new Error("Target role not found in organization.");
-          }
+        if (validTargetRole && member.userId !== ctx.userId) {
           await tx.userRole.deleteMany({ where: { memberId: member.id } });
           await tx.userRole.create({
-            data: { memberId: member.id, roleId: validRole.id },
+            data: { memberId: member.id, roleId: validTargetRole.id },
           });
         }
       });
@@ -154,6 +249,15 @@ export async function bulkUpdateMemberRoleAction(input: unknown) {
         where: { id: parsed.roleId, organizationId: ctx.organizationId },
       });
       if (!role) throw new Error("Target role not found.");
+
+      if (
+        !canAssignTargetRole({
+          actorRoleNames: ctx.roleNames,
+          targetRoleName: role.name,
+        })
+      ) {
+        throw new Error("Only an organization ADMIN can assign the ADMIN role.");
+      }
 
       const members = await prisma.organizationMember.findMany({
         where: {
@@ -189,41 +293,16 @@ export async function bulkUpdateMemberRoleAction(input: unknown) {
 }
 
 export async function removeMemberAction(input: unknown) {
-  return runAuthenticatedAction({
+  const res = await runAuthenticatedAction({
     permission: "team.suspend",
     schema: memberIdSchema,
     input,
     handler: async (ctx, parsed) => {
-      if (parsed.id.startsWith("inv:")) {
-        const invId = parsed.id.slice(4);
-        await prisma.invitation.updateMany({
-          where: { id: invId, organizationId: ctx.organizationId },
-          data: { status: "CANCELLED" },
-        });
-      } else {
-        const member = await prisma.organizationMember.findFirst({
-          where: { id: parsed.id, organizationId: ctx.organizationId },
-        });
-        if (!member) throw new Error("Member not found.");
-        if (member.userId === ctx.userId) {
-          throw new Error("You cannot remove your own active session membership.");
-        }
-        await prisma.organizationMember.delete({ where: { id: member.id } });
-      }
-
-      await recordActivityLog(ctx, {
-        module: "Team Members",
-        category: "Team Management",
-        action: "DELETED",
-        entityType: "OrganizationMember",
-        entityId: parsed.id,
-        description: "Removed member or cancelled pending workspace invitation",
-        isSecurityEvent: true,
-      });
-
-      revalidatePath("/dashboard/team");
-      return { removedId: parsed.id };
+      return removeOrganizationMember(ctx, parsed.id);
     },
   });
+  if (res.success) {
+    revalidatePath("/dashboard/team");
+  }
+  return res;
 }
-

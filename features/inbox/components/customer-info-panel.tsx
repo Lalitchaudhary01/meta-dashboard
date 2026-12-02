@@ -20,15 +20,16 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
-import { DEMO_AGENTS } from "@/config/crm-demo-data";
 import { internalNoteSchema } from "../schemas/inbox.schema";
 import { formatFullPhone, OPT_IN_LABEL } from "@/features/contacts";
+import type { TeamMember } from "@/types/admin";
 import type { Contact, Conversation } from "@/types/crm";
 
 interface CustomerInfoPanelProps {
   contact: Contact | null;
   conversation: Conversation | null;
-  onAssignAgent: (agent: string | null) => void;
+  teamMembers?: readonly TeamMember[];
+  onAssignAgent: (agent: string | null, userId?: string | null) => void;
   onAddTag: (tag: string) => void;
   onRemoveTag: (tag: string) => void;
   onAddNote: (content: string) => void;
@@ -37,6 +38,7 @@ interface CustomerInfoPanelProps {
 export function CustomerInfoPanel({
   contact,
   conversation,
+  teamMembers = [],
   onAssignAgent,
   onAddTag,
   onRemoveTag,
@@ -149,15 +151,23 @@ export function CustomerInfoPanel({
         <Select
           id="inbox-assignee"
           value={conversation.assignedTo ?? ""}
-          onChange={(e) => onAssignAgent(e.target.value || null)}
+          onChange={(e) => {
+            const selectedName = e.target.value || null;
+            const matchedMember = selectedName
+              ? teamMembers.find((m) => m.name === selectedName)
+              : undefined;
+            onAssignAgent(selectedName, matchedMember?.userId ?? null);
+          }}
           className="h-8 text-xs"
         >
           <option value="">Unassigned</option>
-          {DEMO_AGENTS.map((agent) => (
-            <option key={agent} value={agent}>
-              {agent}
-            </option>
-          ))}
+          {teamMembers
+            .filter((m) => m.status === "Active")
+            .map((member) => (
+              <option key={member.id} value={member.name}>
+                {member.name}
+              </option>
+            ))}
         </Select>
       </div>
 
@@ -221,20 +231,34 @@ export function CustomerInfoPanel({
         </form>
 
         <div className="space-y-2">
-          {contact.notes.length === 0 ? (
+          {(conversation.internalNotes?.length ?? 0) === 0 &&
+          contact.notes.length === 0 ? (
             <p className="text-[11px] text-tertiary">No internal notes yet.</p>
           ) : (
-            contact.notes.map((note) => (
-              <div
-                key={note.id}
-                className="rounded-md border border-border bg-background/60 p-2.5 text-xs space-y-1"
-              >
-                <p className="text-foreground leading-relaxed">{note.content}</p>
-                <p className="text-[10.5px] text-tertiary">
-                  {note.author} · {note.createdAt}
-                </p>
-              </div>
-            ))
+            <>
+              {(conversation.internalNotes ?? []).map((note) => (
+                <div
+                  key={note.id}
+                  className="rounded-md border border-border bg-background/60 p-2.5 text-xs space-y-1"
+                >
+                  <p className="text-foreground leading-relaxed">{note.content}</p>
+                  <p className="text-[10.5px] text-tertiary">
+                    {note.authorName} · {note.createdAt}
+                  </p>
+                </div>
+              ))}
+              {contact.notes.map((note) => (
+                <div
+                  key={note.id}
+                  className="rounded-md border border-border bg-background/60 p-2.5 text-xs space-y-1"
+                >
+                  <p className="text-foreground leading-relaxed">{note.content}</p>
+                  <p className="text-[10.5px] text-tertiary">
+                    {note.author} · {note.createdAt}
+                  </p>
+                </div>
+              ))}
+            </>
           )}
         </div>
       </div>

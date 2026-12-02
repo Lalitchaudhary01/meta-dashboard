@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   AlertCircle,
   CheckCircle2,
@@ -15,79 +16,150 @@ import {
 
 import { WhatsAppAccountDrawer } from "./whatsapp-account-drawer";
 import { WhatsAppSetupWizard } from "./whatsapp-setup-wizard";
+import { EmptyState } from "@/components/shared/empty-state";
 import { PageHeader } from "@/components/shared/page-header";
 import { StatsCard } from "@/components/shared/stats-card";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { crmActions, useCrmState } from "@/lib/crm-store";
+import { useCrmState } from "@/lib/crm-store";
 import { useToast } from "@/providers/toast-provider";
-import type { WhatsAppAccountConnectionStatus } from "@/types/admin";
+import { createWhatsAppAccountAction } from "../actions/create-whatsapp-account.action";
+import { deleteWhatsAppAccountAction } from "../actions/delete-whatsapp-account.action";
+import { getWhatsAppAccountsAction } from "../actions/get-whatsapp-accounts.action";
+import { updateWhatsAppAccountAction } from "../actions/update-whatsapp-account.action";
+import { validateWhatsAppAccountAction } from "../actions/validate-whatsapp-account.action";
+import type {
+  WhatsAppAccountWithRuntime,
+  WhatsAppEnvironmentSummary,
+  WhatsAppRuntimeBadge,
+} from "../types/whatsapp-account.types";
 
-function connectionTone(
-  status: WhatsAppAccountConnectionStatus
+function runtimeBadgeTone(
+  status: WhatsAppRuntimeBadge
 ): "success" | "warning" | "danger" | "neutral" {
   switch (status) {
-    case "Connected":
+    case "CONNECTED":
       return "success";
-    case "Pending Setup":
+    case "NOT_CONFIGURED":
       return "warning";
-    case "Requires Attention":
+    case "ERROR":
       return "danger";
-    case "Not Connected":
-    case "Disconnected":
+    case "DISCONNECTED":
       return "neutral";
   }
 }
 
 export function WhatsAppAccountsWorkspace() {
-  const { whatsappAccounts } = useCrmState();
+  const router = useRouter();
+  const { whatsappAccounts: bootstrapAccounts } = useCrmState();
   const { toast } = useToast();
 
   const [wizardOpen, setWizardOpen] = useState(false);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
+  const [accounts, setAccounts] = useState<WhatsAppAccountWithRuntime[]>(() =>
+    bootstrapAccounts.map((a) => ({
+      ...a,
+      hasEncryptedCredential: a.connectionStatus === "Connected",
+      runtimeStatus:
+        a.connectionStatus === "Connected"
+          ? "CONNECTED"
+          : a.connectionStatus === "Disconnected"
+            ? "DISCONNECTED"
+            : a.connectionStatus === "Requires Attention"
+              ? "ERROR"
+              : "NOT_CONFIGURED",
+    }))
+  );
+  const [envSummary, setEnvSummary] = useState<WhatsAppEnvironmentSummary | null>(
+    null
+  );
+  const [loading, setLoading] = useState(false);
+
+  const loadAccounts = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await getWhatsAppAccountsAction();
+      if (res.success && res.data) {
+        setAccounts(res.data.accounts);
+        setEnvSummary(res.data.environment);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getWhatsAppAccountsAction().then((res) => {
+      if (!cancelled && res.success && res.data) {
+        setAccounts(res.data.accounts);
+        setEnvSummary(res.data.environment);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const activeAccount = useMemo(
-    () =>
-      whatsappAccounts.find((item) => item.id === activeAccountId) ?? null,
-    [whatsappAccounts, activeAccountId]
+    () => accounts.find((item) => item.id === activeAccountId) ?? null,
+    [accounts, activeAccountId]
   );
 
   const kpis = useMemo(() => {
-    const connected = whatsappAccounts.filter(
-      (a) => a.connectionStatus === "Connected"
+    const connected = accounts.filter(
+      (a) => a.runtimeStatus === "CONNECTED"
     ).length;
-    const pendingOrAttention = whatsappAccounts.filter(
+    const notConfiguredOrError = accounts.filter(
       (a) =>
-        a.connectionStatus === "Pending Setup" ||
-        a.connectionStatus === "Requires Attention"
+        a.runtimeStatus === "NOT_CONFIGURED" || a.runtimeStatus === "ERROR"
     ).length;
-    const verifiedNumbers = whatsappAccounts.filter(
+    const verifiedNumbers = accounts.filter(
       (a) => a.phoneNumber && a.phoneNumber !== "Not assigned"
     ).length;
     return {
-      total: whatsappAccounts.length,
+      total: accounts.length,
       connected,
-      pendingOrAttention,
+      notConfiguredOrError,
       verifiedNumbers,
     };
-  }, [whatsappAccounts]);
+  }, [accounts]);
 
-  const handleRefreshAll = () => {
-    for (const acc of whatsappAccounts) {
-      if (acc.connectionStatus === "Connected") {
-        crmActions.updateWhatsAppAccount(acc.id, {
-          lastSynced: "Checked just now (Demo)",
-        });
-      }
+  const handleValidateAccount = async (accountId: string) => {
+    const res = await validateWhatsAppAccountAction({ id: accountId });
+    if (!res.success || !res.data) {
+      toast({
+        title: "Validation request failed",
+        description: res.error ?? "Permission denied or database error.",
+        tone: "danger",
+      });
+      return;
     }
-    toast({
-      title: "Channel status refreshed",
-      description:
-        "Evaluated local Demo Mode account states. No live Meta API calls made.",
-      tone: "info",
-    });
+
+    if (res.data.valid) {
+      toast({
+        title: "CONNECTED",
+        description: "Verified phone number & WABA metadata with Meta Cloud API.",
+        tone: "success",
+      });
+    } else if (res.data.status === "NOT_CONFIGURED") {
+      toast({
+        title: "NOT_CONFIGURED",
+        description: res.data.error ?? "Missing Meta Cloud API credentials.",
+        tone: "warning",
+      });
+    } else {
+      toast({
+        title: "Validation error",
+        description: res.data.error ?? "Meta Cloud API returned an error.",
+        tone: "danger",
+      });
+    }
+
+    await loadAccounts();
+    router.refresh();
   };
 
   return (
@@ -101,9 +173,12 @@ export function WhatsAppAccountsWorkspace() {
               type="button"
               variant="outline"
               size="sm"
-              onClick={handleRefreshAll}
+              disabled={loading}
+              onClick={() => void loadAccounts()}
             >
-              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+              <RefreshCw
+                className={`mr-1.5 h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+              />
               Refresh Status
             </Button>
             <Button type="button" size="sm" onClick={() => setWizardOpen(true)}>
@@ -114,7 +189,7 @@ export function WhatsAppAccountsWorkspace() {
         }
       />
 
-      {/* Honest Demo Mode Banner */}
+      {/* Runtime Environment Configuration Banner */}
       <div className="flex flex-col gap-2 rounded-xl border border-border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-start gap-3">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
@@ -123,16 +198,25 @@ export function WhatsAppAccountsWorkspace() {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <p className="text-xs font-semibold text-foreground">
-                Meta Cloud API Connection — Demo Mode
+                Meta WhatsApp Cloud API Runtime
               </p>
+              <StatusBadge
+                label={
+                  envSummary?.isConfigured ? "CONFIGURED" : "NOT_CONFIGURED"
+                }
+                tone={envSummary?.isConfigured ? "success" : "warning"}
+                withDot
+              />
               <Badge variant="outline" className="text-[10px]">
-                No live OAuth configured
+                {envSummary?.redisConfigured
+                  ? "Redis Queue Ready"
+                  : "Queue Not Configured (Direct Dispatch Mode)"}
               </Badge>
             </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              Live Meta Embedded Signup and Cloud API webhooks are planned for
-              Phase 2. Use the onboarding wizard to preview and test account
-              states safely with demo data.
+            <p className="mt-1 text-xs text-muted-foreground">
+              {envSummary && !envSummary.isConfigured
+                ? `Missing server variables: ${envSummary.missingVariables.join(", ") || "WHATSAPP_API_VERSION, WHATSAPP_ACCESS_TOKEN, WHATSAPP_APP_SECRET, WHATSAPP_VERIFY_TOKEN"}. Add credentials in .env or configure encrypted per-account tokens below.`
+                : `Graph API ${envSummary?.apiVersion ?? "configured"} · Webhook callback: ${envSummary?.webhookCallbackUrl ?? "/api/webhooks/whatsapp"}`}
             </p>
           </div>
         </div>
@@ -151,144 +235,171 @@ export function WhatsAppAccountsWorkspace() {
         <StatsCard
           label="Total Accounts"
           value={kpis.total}
-          helperText="Configured workspace slots"
+          helperText="Registered organization WABAs"
           icon={Smartphone}
         />
         <StatsCard
-          label="Connected (Demo)"
+          label="Connected"
           value={kpis.connected}
-          helperText="Active in local sandbox state"
+          helperText="Verified with Meta Cloud API"
           icon={CheckCircle2}
           tone="success"
         />
         <StatsCard
-          label="Pending / Attention"
-          value={kpis.pendingOrAttention}
-          helperText="Awaiting onboarding or setup"
+          label="Not Configured / Error"
+          value={kpis.notConfiguredOrError}
+          helperText="Missing token or validation error"
           icon={AlertCircle}
           tone="warning"
         />
         <StatsCard
           label="Phone Numbers"
           value={kpis.verifiedNumbers}
-          helperText="Assigned display phone numbers"
+          helperText="Assigned business numbers"
           icon={Phone}
         />
       </div>
 
-      {/* Account Cards Grid */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {whatsappAccounts.map((account) => (
-          <Card
-            key={account.id}
-            className="flex flex-col justify-between border border-border bg-card p-5 transition-colors hover:border-border/80"
-          >
-            <div className="space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-start gap-3">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border bg-primary/10 text-primary">
-                    <MessageSquare className="h-5 w-5" />
+      {accounts.length === 0 ? (
+        <Card className="p-8">
+          <EmptyState
+            icon={MessageSquare}
+            title="No WhatsApp Business Accounts connected"
+            description="Register your Meta WABA ID, Phone Number ID, and System User access token to enable real messaging and webhooks."
+            badgeText="NOT_CONFIGURED"
+            action={
+              <Button size="sm" onClick={() => setWizardOpen(true)}>
+                <Plus className="mr-1.5 h-3.5 w-3.5" />
+                Connect WhatsApp Account
+              </Button>
+            }
+          />
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {accounts.map((account) => (
+            <Card
+              key={account.id}
+              className="flex flex-col justify-between border border-border bg-card p-5 transition-colors hover:border-border/80"
+            >
+              <div className="space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border bg-primary/10 text-primary">
+                      <MessageSquare className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-semibold text-foreground">
+                        {account.businessName}
+                      </h3>
+                      <p className="text-xs text-muted-foreground">
+                        {account.displayName} • {account.phoneNumber}
+                      </p>
+                    </div>
+                  </div>
+                  <StatusBadge
+                    label={account.runtimeStatus}
+                    tone={runtimeBadgeTone(account.runtimeStatus)}
+                    withDot
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted/20 p-3 text-xs">
+                  <div>
+                    <span className="text-[11px] text-muted-foreground">
+                      WABA ID
+                    </span>
+                    <p className="truncate font-mono text-[11px] text-foreground">
+                      {account.wabaId}
+                    </p>
                   </div>
                   <div>
-                    <h3 className="text-sm font-semibold text-foreground">
-                      {account.businessName}
-                    </h3>
-                    <p className="text-xs text-muted-foreground">
-                      {account.displayName} • {account.phoneNumber}
+                    <span className="text-[11px] text-muted-foreground">
+                      Phone Number ID
+                    </span>
+                    <p className="truncate font-mono text-[11px] text-foreground">
+                      {account.phoneNumberId}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-muted-foreground">
+                      Quality Rating
+                    </span>
+                    <p className="font-medium text-foreground">
+                      {account.qualityRating}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-muted-foreground">
+                      Messaging Limit
+                    </span>
+                    <p className="font-medium text-foreground">
+                      {account.messagingLimit}
                     </p>
                   </div>
                 </div>
-                <StatusBadge
-                  label={account.connectionStatus}
-                  tone={connectionTone(account.connectionStatus)}
-                  withDot
-                />
-              </div>
 
-              <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted/20 p-3 text-xs">
-                <div>
-                  <span className="text-[11px] text-muted-foreground">
-                    WABA ID
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                  <span className="flex items-center gap-1">
+                    <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                    {account.webhookStatus}
                   </span>
-                  <p className="truncate font-mono text-[11px] text-foreground">
-                    {account.wabaId}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-[11px] text-muted-foreground">
-                    Phone Number ID
-                  </span>
-                  <p className="truncate font-mono text-[11px] text-foreground">
-                    {account.phoneNumberId}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-[11px] text-muted-foreground">
-                    Quality Rating
-                  </span>
-                  <p className="font-medium text-foreground">
-                    {account.qualityRating}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-[11px] text-muted-foreground">
-                    Messaging Limit
-                  </span>
-                  <p className="font-medium text-foreground">
-                    {account.messagingLimit}
-                  </p>
+                  <span>Last synced: {account.lastSynced}</span>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                <span className="flex items-center gap-1">
-                  <ShieldCheck className="h-3.5 w-3.5 text-primary" />
-                  {account.webhookStatus}
-                </span>
-                <span>Last synced: {account.lastSynced}</span>
-              </div>
-            </div>
-
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3.5">
-              <Badge variant="outline" className="text-[11px]">
-                Status: {account.accountStatus}
-              </Badge>
-              <div className="flex items-center gap-2">
-                {account.connectionStatus === "Not Connected" ||
-                account.connectionStatus === "Disconnected" ? (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3.5">
+                <Badge variant="outline" className="text-[11px]">
+                  {account.hasEncryptedCredential
+                    ? "Encrypted Credential"
+                    : "No Account Token"}
+                </Badge>
+                <div className="flex items-center gap-2">
                   <Button
                     type="button"
                     size="sm"
-                    onClick={() => setWizardOpen(true)}
+                    variant="outline"
+                    onClick={() => void handleValidateAccount(account.id)}
                   >
-                    Connect
+                    Validate
                   </Button>
-                ) : null}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setActiveAccountId(account.id)}
-                >
-                  Inspect Account
-                </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setActiveAccountId(account.id)}
+                  >
+                    Inspect Account
+                  </Button>
+                </div>
               </div>
-            </div>
-          </Card>
-        ))}
-      </div>
+            </Card>
+          ))}
+        </div>
+      )}
 
       <WhatsAppSetupWizard
         open={wizardOpen}
         onOpenChange={setWizardOpen}
-        onComplete={(account) => {
-          const created = crmActions.addDemoWhatsAppAccount(account);
-          setActiveAccountId(created.id);
-          toast({
-            title: "Demo WhatsApp account added",
-            description: `${created.businessName} (${created.phoneNumber}) saved in Demo Mode.`,
-            tone: "success",
-          });
+        webhookCallbackUrl={envSummary?.webhookCallbackUrl}
+        onComplete={async (payload) => {
+          const res = await createWhatsAppAccountAction(payload);
+          if (res.success && res.data) {
+            setActiveAccountId(res.data.id);
+            toast({
+              title:
+                res.data.status === "CONNECTED"
+                  ? "WhatsApp account connected"
+                  : `Saved (${res.data.status})`,
+              description:
+                res.data.error ??
+                `${payload.businessName} registered in PostgreSQL.`,
+              tone: res.data.status === "CONNECTED" ? "success" : "warning",
+            });
+            await loadAccounts();
+            router.refresh();
+          }
+          return res;
         }}
       />
 
@@ -298,14 +409,41 @@ export function WhatsAppAccountsWorkspace() {
         onOpenChange={(open) => {
           if (!open) setActiveAccountId(null);
         }}
-        onOpenWizard={() => setWizardOpen(true)}
-        onUpdate={(id, patch) => {
-          crmActions.updateWhatsAppAccount(id, patch);
+        onValidate={handleValidateAccount}
+        onUpdate={async (id, patch) => {
+          const res = await updateWhatsAppAccountAction({ id, ...patch });
+          if (!res.success) {
+            toast({
+              title: "Update failed",
+              description: res.error ?? "Permission denied or validation error.",
+              tone: "danger",
+            });
+            return res;
+          }
           toast({
-            title: "Account updated",
-            description: "Demo WhatsApp channel configuration saved.",
+            title: "WhatsApp account updated",
             tone: "success",
           });
+          await loadAccounts();
+          router.refresh();
+          return res;
+        }}
+        onDelete={async (id) => {
+          const res = await deleteWhatsAppAccountAction({ id });
+          if (!res.success) {
+            toast({
+              title: "Delete failed",
+              description: res.error ?? "Permission denied.",
+              tone: "danger",
+            });
+            return;
+          }
+          toast({
+            title: "WhatsApp account removed",
+            tone: "success",
+          });
+          await loadAccounts();
+          router.refresh();
         }}
       />
     </div>

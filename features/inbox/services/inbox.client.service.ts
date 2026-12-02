@@ -11,16 +11,16 @@ export interface ServiceWindowStatus {
 
 export function getServiceWindowStatus(
   lastCustomerMessageAt: string,
-  referenceNowIso = "2026-12-02T05:40:00.000Z"
+  referenceNowIso?: string
 ): ServiceWindowStatus {
   const lastMs = Date.parse(lastCustomerMessageAt);
-  const nowMs = Date.parse(referenceNowIso);
+  const nowMs = referenceNowIso ? Date.parse(referenceNowIso) : Date.now();
 
-  if (Number.isNaN(lastMs) || Number.isNaN(nowMs)) {
+  if (Number.isNaN(lastMs) || Number.isNaN(nowMs) || lastMs <= 0) {
     return {
       isOpen: false,
       hoursRemaining: 0,
-      label: "Service window closed — template required",
+      label: "Service window closed — approved template required",
     };
   }
 
@@ -48,9 +48,11 @@ export function filterConversations(
   contactsMap: Map<string, Contact>,
   filter: ConversationFilter,
   searchQuery: string,
-  assigneeFilter: string
+  assigneeFilter: string,
+  currentUserName?: string
 ): Conversation[] {
   const q = searchQuery.trim().toLowerCase();
+  const me = currentUserName ?? CURRENT_AGENT;
 
   return conversations.filter((conv) => {
     if (conv.status === "archived") return false;
@@ -62,7 +64,7 @@ export function filterConversations(
     }
 
     if (filter === "unread" && conv.unreadCount === 0) return false;
-    if (filter === "assigned_to_me" && conv.assignedTo !== CURRENT_AGENT) return false;
+    if (filter === "assigned_to_me" && conv.assignedTo !== me) return false;
     if (filter === "unassigned" && conv.assignedTo !== null) return false;
 
     if (assigneeFilter !== "all") {

@@ -10,6 +10,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { isDisallowedRoleName } from "@/lib/permissions";
+import type { ActionResult } from "@/types/api";
 import { createRoleSchema, type CreateRoleValues } from "../schemas/role.schema";
 import type { WorkspaceRole } from "@/types/admin";
 
@@ -21,7 +23,7 @@ interface CreateRoleModalProps {
     name: string;
     description: string;
     permissions: string[];
-  }) => WorkspaceRole;
+  }) => Promise<ActionResult<{ id: string }>>;
 }
 
 function CreateRoleForm({
@@ -35,11 +37,14 @@ function CreateRoleForm({
     name: string;
     description: string;
     permissions: string[];
-  }) => WorkspaceRole;
+  }) => Promise<ActionResult<{ id: string }>>;
 }) {
-  const [templateRoleId, setTemplateRoleId] = useState<string>(
-    roles.find((r) => r.id === "role-agent")?.id ?? "none"
-  );
+  const defaultPreset =
+    roles.find((r) => r.name.toUpperCase() === "AGENT")?.id ??
+    roles[0]?.id ??
+    "none";
+  const [templateRoleId, setTemplateRoleId] = useState<string>(defaultPreset);
+  const [serverError, setServerError] = useState<string | null>(null);
 
   const {
     register,
@@ -61,7 +66,16 @@ function CreateRoleForm({
           "dashboard.overview.view",
         ]);
 
-  const onSubmit = (values: CreateRoleValues) => {
+  const onSubmit = async (values: CreateRoleValues) => {
+    setServerError(null);
+    if (isDisallowedRoleName(values.name)) {
+      setError("name", {
+        type: "manual",
+        message: "Super Admin role is intentionally disabled in workspace RBAC.",
+      });
+      return;
+    }
+
     const normalized = values.name.trim().toLowerCase();
     if (roles.some((r) => r.name.trim().toLowerCase() === normalized)) {
       setError("name", {
@@ -71,16 +85,26 @@ function CreateRoleForm({
       return;
     }
 
-    onCreateRole({
+    const res = await onCreateRole({
       name: values.name.trim(),
       description: values.description.trim(),
       permissions: [...templatePermissions],
     });
+    if (!res.success) {
+      setServerError(res.error ?? "Failed to create role.");
+      return;
+    }
     onClose();
   };
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+      {serverError ? (
+        <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+          {serverError}
+        </div>
+      ) : null}
+
       <div className="space-y-1.5">
         <label
           htmlFor="create-role-name"
@@ -142,12 +166,17 @@ function CreateRoleForm({
       </div>
 
       <div className="flex items-center justify-end gap-2 border-t border-border pt-4">
-        <Button type="button" variant="outline" onClick={onClose}>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={isSubmitting}
+          onClick={onClose}
+        >
           Cancel
         </Button>
         <Button type="submit" disabled={isSubmitting}>
           <ShieldPlus className="mr-1.5 h-3.5 w-3.5" />
-          Create Role
+          {isSubmitting ? "Creating..." : "Create Role"}
         </Button>
       </div>
     </form>
@@ -165,16 +194,13 @@ export function CreateRoleModal({
       open={open}
       onOpenChange={onOpenChange}
       title="Create Custom Role"
-      description="Create a new role for workspace members. Super Admin privileges cannot be created in workspace RBAC."
-      maxWidthClass="max-w-lg"
+      description="Configure a new workspace role with customized module access permissions."
     >
-      {open ? (
-        <CreateRoleForm
-          roles={roles}
-          onClose={() => onOpenChange(false)}
-          onCreateRole={onCreateRole}
-        />
-      ) : null}
+      <CreateRoleForm
+        roles={roles}
+        onClose={() => onOpenChange(false)}
+        onCreateRole={onCreateRole}
+      />
     </FormModal>
   );
 }

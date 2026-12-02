@@ -1,26 +1,27 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
-import {
-  addContactsToGroupAction,
-  createContactGroupAction,
-  deleteContactGroupAction,
-  removeContactFromGroupAction,
-} from "@/features/contact-groups/actions/contact-group.action";
-import { bulkAssignTagAction } from "@/features/contacts/actions/contact-tag.action";
+import { addContactsToGroupAction } from "@/features/contact-groups/actions/add-contacts-to-group.action";
+import { createContactGroupAction } from "@/features/contact-groups/actions/create-group.action";
+import { deleteContactGroupAction } from "@/features/contact-groups/actions/delete-group.action";
+import { removeContactFromGroupAction } from "@/features/contact-groups/actions/remove-contacts-from-group.action";
+import { bulkDeleteContactsAction } from "@/features/contacts/actions/bulk-delete-contacts.action";
+import { createContactAction } from "@/features/contacts/actions/create-contact.action";
+import { importContactsAction } from "@/features/contacts/actions/import-contacts.action";
 import {
   addContactNoteAction,
-  createContactAction,
-  deleteContactsAction,
-  importContactsAction,
+  bulkAssignTagAction,
   updateContactAction,
-} from "@/features/contacts/actions/contact.action";
-import { createCampaignAction, updateCampaignStatusAction } from "@/features/campaigns/actions/campaign.action";
-import {
-  assignConversationAction,
-  setConversationReadStateAction,
-  updateConversationStatusAction,
-} from "@/features/inbox/actions/inbox.action";
+} from "@/features/contacts/actions/update-contact.action";
+import { cancelCampaignAction } from "@/features/campaigns/actions/cancel-campaign.action";
+import { createCampaignAction } from "@/features/campaigns/actions/create-campaign.action";
+import { duplicateCampaignAction } from "@/features/campaigns/actions/duplicate-campaign.action";
+import { pauseCampaignAction } from "@/features/campaigns/actions/pause-campaign.action";
+import { resumeCampaignAction } from "@/features/campaigns/actions/resume-campaign.action";
+import { startCampaignAction } from "@/features/campaigns/actions/start-campaign.action";
+import { assignConversationAction } from "@/features/conversations/actions/assign-conversation.action";
+import { markConversationReadAction } from "@/features/conversations/actions/mark-conversation-read.action";
+import { updateConversationStatusAction } from "@/features/conversations/actions/update-conversation-status.action";
 import { updateIntegrationAction } from "@/features/integrations/actions/integration.action";
 import { sendMessageAction } from "@/features/inbox/actions/message.action";
 import {
@@ -55,7 +56,10 @@ import {
   removeMemberAction,
   updateMemberAction,
 } from "@/features/team-members/actions/team.action";
-import { createTemplateAction, deleteTemplateAction } from "@/features/templates/actions/template.action";
+import { createTemplateAction } from "@/features/templates/actions/create-template.action";
+import { deleteTemplateAction } from "@/features/templates/actions/delete-template.action";
+import { duplicateTemplateAction } from "@/features/templates/actions/duplicate-template.action";
+import { updateTemplateAction } from "@/features/templates/actions/update-template.action";
 import {
   createWorkflowAction,
   saveWorkflowNodesAction,
@@ -70,10 +74,8 @@ import {
   deleteWebhookAction,
   upsertWebhookAction,
 } from "@/features/api-webhooks/actions/webhook.action";
-import {
-  connectWhatsAppAccountAction,
-  updateWhatsAppAccountAction,
-} from "@/features/whatsapp-accounts/actions/whatsapp-account.action";
+import { createWhatsAppAccountAction } from "@/features/whatsapp-accounts/actions/create-whatsapp-account.action";
+import { updateWhatsAppAccountAction } from "@/features/whatsapp-accounts/actions/update-whatsapp-account.action";
 import type { ActionResult } from "@/types/api";
 import {
   CURRENT_AGENT,
@@ -564,7 +566,7 @@ export const crmActions = {
       })),
     }));
 
-    dispatchToServer(() => deleteContactsAction({ contactIds: [...ids] }));
+    dispatchToServer(() => bulkDeleteContactsAction({ contactIds: [...ids] }));
   },
 
   bulkAssignTag(contactIds: readonly string[], tag: string): void {
@@ -831,7 +833,7 @@ export const crmActions = {
       ),
     }));
     dispatchToServer(() =>
-      setConversationReadStateAction({ conversationId, unreadCount: 0 })
+      markConversationReadAction({ conversationId, unreadCount: 0 })
     );
   },
 
@@ -845,7 +847,7 @@ export const crmActions = {
       ),
     }));
     dispatchToServer(() =>
-      setConversationReadStateAction({ conversationId, unreadCount: 1 })
+      markConversationReadAction({ conversationId, unreadCount: 1 })
     );
   },
 
@@ -867,19 +869,88 @@ export const crmActions = {
     );
   },
 
-  assignConversation(conversationId: string, agent: string | null): void {
+  assignConversation(
+    conversationId: string,
+    agent: string | null,
+    assignedToUserId?: string | null
+  ): void {
     commitState((prev) => ({
       ...prev,
       conversations: prev.conversations.map((c) =>
-        c.id === conversationId ? { ...c, assignedTo: agent } : c
+        c.id === conversationId
+          ? { ...c, assignedTo: agent, assignedToId: assignedToUserId ?? null }
+          : c
       ),
     }));
     dispatchToServer(() =>
       assignConversationAction({
         conversationId,
-        assignedToUserId: null,
+        assignedToUserId: assignedToUserId ?? null,
       })
     );
+  },
+
+  appendConversationMessage(conversationId: string, msg: InboxMessage): void {
+    const preview =
+      msg.text.trim() ||
+      (msg.attachment ? `[${msg.attachment.type}] ${msg.attachment.fileName}` : "");
+    commitState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.map((c) =>
+        c.id === conversationId
+          ? {
+              ...c,
+              unreadCount: 0,
+              lastMessagePreview: preview,
+              lastMessageTimeLabel: msg.timestamp,
+              messages: [...c.messages, msg],
+            }
+          : c
+      ),
+    }));
+  },
+
+  updateConversationMessage(
+    conversationId: string,
+    localOrServerId: string,
+    patch: Partial<InboxMessage>
+  ): void {
+    commitState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.map((c) =>
+        c.id === conversationId
+          ? {
+              ...c,
+              messages: c.messages.map((m) =>
+                m.id === localOrServerId ? { ...m, ...patch } : m
+              ),
+            }
+          : c
+      ),
+    }));
+  },
+
+  appendConversationInternalNote(
+    conversationId: string,
+    note: {
+      id: string;
+      authorId?: string | null;
+      authorName: string;
+      content: string;
+      createdAt: string;
+    }
+  ): void {
+    commitState((prev) => ({
+      ...prev,
+      conversations: prev.conversations.map((c) =>
+        c.id === conversationId
+          ? {
+              ...c,
+              internalNotes: [note, ...(c.internalNotes ?? [])],
+            }
+          : c
+      ),
+    }));
   },
 
   sendDemoMessage(params: {
@@ -898,30 +969,13 @@ export const crmActions = {
       text: params.text,
       timestamp: time,
       dateLabel: "Today",
-      status: "delivered",
+      status: "queued",
       attachment: params.attachment,
       templateName: params.templateName,
       replyTo: params.replyTo,
     };
 
-    const preview =
-      params.text.trim() ||
-      (params.attachment ? `[${params.attachment.type}] ${params.attachment.fileName}` : "");
-
-    commitState((prev) => ({
-      ...prev,
-      conversations: prev.conversations.map((c) =>
-        c.id === params.conversationId
-          ? {
-              ...c,
-              unreadCount: 0,
-              lastMessagePreview: preview,
-              lastMessageTimeLabel: time,
-              messages: [...c.messages, msg],
-            }
-          : c
-      ),
-    }));
+    this.appendConversationMessage(params.conversationId, msg);
 
     const current = loadClientState();
     const matchedTemplate = params.templateName
@@ -934,7 +988,11 @@ export const crmActions = {
         type: params.templateName
           ? "TEMPLATE"
           : params.attachment
-            ? (params.attachment.type.toUpperCase() as "IMAGE" | "DOCUMENT" | "AUDIO")
+            ? (params.attachment.type.toUpperCase() as
+                | "IMAGE"
+                | "VIDEO"
+                | "DOCUMENT"
+                | "AUDIO")
             : "TEXT",
         text: params.text,
         templateId: matchedTemplate?.id,
@@ -943,6 +1001,13 @@ export const crmActions = {
   },
 
   // --- Campaigns ---
+  replaceCampaigns(campaigns: Campaign[]): void {
+    commitState((prev) => ({
+      ...prev,
+      campaigns,
+    }));
+  },
+
   createCampaign(campaign: Omit<Campaign, "id" | "createdAt">): Campaign {
     const newCampaign: Campaign = {
       ...campaign,
@@ -958,16 +1023,20 @@ export const crmActions = {
       createCampaignAction({
         name: campaign.name,
         description: campaign.description,
-        category: campaign.category,
+        category: campaign.category.toUpperCase(),
         internalNotes: campaign.internalNotes,
+        whatsappAccountId: campaign.whatsappAccountId ?? null,
         templateId: campaign.templateId,
         selectedContactIds: campaign.selectedContactIds,
         selectedGroupIds: campaign.selectedGroupIds,
         variableMappings: campaign.variableMappings,
+        variableFallbacks: campaign.variableFallbacks ?? {},
         mode:
           campaign.status === "Scheduled"
             ? "later"
-            : campaign.status === "Queued" || campaign.status === "Running"
+            : campaign.status === "Queued" ||
+                campaign.status === "Processing" ||
+                campaign.status === "Running"
               ? "now"
               : "draft",
         scheduledAt: campaign.scheduledAt,
@@ -989,7 +1058,7 @@ export const crmActions = {
                 {
                   id: `ca-${Date.now()}`,
                   title: `Status changed to ${status}`,
-                  description: `Updated by ${CURRENT_AGENT} in demo workspace.`,
+                  description: `Updated by ${CURRENT_AGENT}.`,
                   timestamp: "Just now",
                 },
                 ...cmp.activities,
@@ -999,13 +1068,14 @@ export const crmActions = {
       ),
     }));
 
-    if (status === "Queued" || status === "Running" || status === "Cancelled") {
-      dispatchToServer(() =>
-        updateCampaignStatusAction({
-          campaignId: id,
-          status: status.toUpperCase() as "QUEUED" | "RUNNING" | "CANCELLED",
-        })
-      );
+    if (status === "Cancelled") {
+      dispatchToServer(() => cancelCampaignAction({ campaignId: id }));
+    } else if (status === "Paused") {
+      dispatchToServer(() => pauseCampaignAction({ campaignId: id }));
+    } else if (status === "Queued" || status === "Running" || status === "Processing") {
+      dispatchToServer(() => startCampaignAction({ campaignId: id }));
+    } else if (status === "Scheduled") {
+      dispatchToServer(() => resumeCampaignAction({ campaignId: id }));
     }
   },
 
@@ -1024,17 +1094,12 @@ export const crmActions = {
       read: 0,
       failed: 0,
       createdAt: todayIsoDate(),
-      recipients: source.recipients.map((r) => ({
-        ...r,
-        status: "Queued",
-        failureReason: undefined,
-        updatedAt: "Draft",
-      })),
+      recipients: [],
       activities: [
         {
           id: `ca-${Date.now()}`,
           title: "Campaign duplicated",
-          description: `Cloned from "${source.name}" by ${CURRENT_AGENT}.`,
+          description: `Duplicated from "${source.name}" as Draft.`,
           timestamp: "Just now",
         },
       ],
@@ -1044,10 +1109,18 @@ export const crmActions = {
       ...prev,
       campaigns: [copy, ...prev.campaigns],
     }));
+    dispatchToServer(() => duplicateCampaignAction({ campaignId: id }));
     return copy;
   },
 
   // --- Message Templates ---
+  replaceTemplates(templates: ManagedTemplate[]): void {
+    commitState((prev) => ({
+      ...prev,
+      templates,
+    }));
+  },
+
   createTemplate(
     template: Omit<
       ManagedTemplate,
@@ -1079,7 +1152,7 @@ export const crmActions = {
         footer: template.footer ?? "",
         buttons: template.buttons,
         sampleValues: template.sampleValues,
-        status: template.status === "Pending" ? "PENDING" : "DRAFT",
+        submitAfterCreate: false,
       })
     );
     return created;
@@ -1093,6 +1166,20 @@ export const crmActions = {
         tpl.id === id ? { ...tpl, ...patch, updatedAt: today } : tpl
       ),
     }));
+    dispatchToServer(() =>
+      updateTemplateAction({
+        id,
+        name: patch.name,
+        category: patch.category,
+        language: patch.language,
+        headerType: patch.headerType,
+        headerText: patch.headerText,
+        body: patch.body,
+        footer: patch.footer,
+        buttons: patch.buttons,
+        sampleValues: patch.sampleValues,
+      })
+    );
   },
 
   duplicateTemplate(id: string): ManagedTemplate | null {
@@ -1116,6 +1203,7 @@ export const crmActions = {
       ...prev,
       templates: [copy, ...prev.templates],
     }));
+    dispatchToServer(() => duplicateTemplateAction({ id }));
     return copy;
   },
 
@@ -1541,7 +1629,7 @@ export const crmActions = {
       whatsappAccounts: [created, ...prev.whatsappAccounts],
     }));
     dispatchToServer(() =>
-      connectWhatsAppAccountAction({
+      createWhatsAppAccountAction({
         portfolioId: account.portfolioId,
         wabaId: account.wabaId,
         businessName: account.businessName,
@@ -1549,6 +1637,7 @@ export const crmActions = {
         phoneNumber: account.phoneNumber,
         displayName: account.displayName,
         phoneNumberId: account.phoneNumberId,
+        validateOnCreate: true,
       })
     );
     return created;

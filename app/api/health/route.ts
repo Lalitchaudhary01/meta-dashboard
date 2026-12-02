@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { isDatabaseConfigured, prisma } from "@/lib/prisma";
+import { getWhatsAppEnvStatus } from "@/server/integrations/whatsapp";
 import { isRedisConfigured } from "@/server/queue";
 
 export async function GET() {
@@ -16,6 +17,8 @@ export async function GET() {
     }
   }
 
+  const waEnv = getWhatsAppEnvStatus();
+
   return NextResponse.json(
     {
       status: dbConnected ? "healthy" : "degraded",
@@ -26,14 +29,14 @@ export async function GET() {
       redis: {
         configured: isRedisConfigured(),
       },
-      metaCloudApi: {
-        appSecretConfigured: Boolean(process.env.META_APP_SECRET?.trim()),
-        verifyTokenConfigured: Boolean(
-          process.env.META_WEBHOOK_VERIFY_TOKEN?.trim()
-        ),
+      whatsappCloudApi: {
+        configured: waEnv.isConfigured,
+        apiVersionConfigured: waEnv.apiVersionValid,
+        appSecretConfigured: waEnv.hasAppSecret,
+        verifyTokenConfigured: waEnv.hasVerifyToken,
+        missingVariables: waEnv.missingVariables,
       },
     },
     { status: 200 }
   );
 }
-

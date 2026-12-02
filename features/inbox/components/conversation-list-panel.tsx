@@ -4,9 +4,9 @@ import { AlertCircle, CheckCheck } from "lucide-react";
 import { ContactAvatar } from "@/components/shared/contact-avatar";
 import { FilterDropdown } from "@/components/shared/filter-dropdown";
 import { SearchInput } from "@/components/shared/search-input";
-import { DEMO_AGENTS } from "@/config/crm-demo-data";
 import { formatFullPhone } from "@/features/contacts";
 import { cn } from "@/lib/utils";
+import type { TeamMember } from "@/types/admin";
 import type {
   Contact,
   Conversation,
@@ -24,6 +24,7 @@ const FILTER_TABS: ReadonlyArray<{ id: ConversationFilter; label: string }> = [
 interface ConversationListPanelProps {
   conversations: readonly Conversation[];
   contactsMap: Map<string, Contact>;
+  teamMembers?: readonly TeamMember[];
   selectedId: string | null;
   onSelect: (conversationId: string) => void;
   filter: ConversationFilter;
@@ -39,6 +40,7 @@ interface ConversationListPanelProps {
 export function ConversationListPanel({
   conversations,
   contactsMap,
+  teamMembers = [],
   selectedId,
   onSelect,
   filter,
@@ -50,10 +52,14 @@ export function ConversationListPanel({
   dateFilter,
   onDateFilterChange,
 }: ConversationListPanelProps) {
+  const activeAgentNames = teamMembers
+    .filter((m) => m.status === "Active")
+    .map((m) => m.name);
+
   const assigneeOptions = [
     { value: "all", label: "All agents" },
     { value: "unassigned", label: "Unassigned" },
-    ...DEMO_AGENTS.map((agent) => ({ value: agent, label: agent })),
+    ...activeAgentNames.map((agent) => ({ value: agent, label: agent })),
   ];
 
   const dateOptions = [

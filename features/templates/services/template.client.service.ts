@@ -12,6 +12,19 @@ export function extractTemplateVariables(body: string): string[] {
   return unique.sort((a, b) => Number(a) - Number(b));
 }
 
+export function validateSequentialVariables(body: string): string | null {
+  if (/\{\{0+\}\}/.test(body)) {
+    return "Template variables must start at {{1}} ({{0}} is invalid).";
+  }
+  const vars = extractTemplateVariables(body).map(Number);
+  for (let i = 0; i < vars.length; i += 1) {
+    if (vars[i] !== i + 1) {
+      return `Variables must be sequential starting at {{1}} (missing {{${i + 1}}}).`;
+    }
+  }
+  return null;
+}
+
 export { renderManagedTemplateBody } from "@/lib/utils";
 
 export function getHeaderTypeLabel(headerType: TemplateHeaderType): string {
@@ -37,18 +50,37 @@ export function getTemplateEstimatedCost(
   return 0.012;
 }
 
-export function validateTemplateButtons(buttons: readonly TemplateButton[]): string | null {
+export function validateTemplateButtons(
+  buttons: readonly TemplateButton[]
+): string | null {
+  if (buttons.length > 3) {
+    return "WhatsApp templates support at most 3 buttons.";
+  }
+  const urlCount = buttons.filter((b) => b.type === "url").length;
+  const phoneCount = buttons.filter((b) => b.type === "phone").length;
+  if (urlCount > 2) {
+    return "At most 2 URL buttons are allowed per template.";
+  }
+  if (phoneCount > 1) {
+    return "At most 1 phone number button is allowed per template.";
+  }
+
   for (const btn of buttons) {
     if (!btn.label.trim()) {
       return "All buttons must have a label.";
     }
+    if (btn.label.trim().length > 25) {
+      return `Button label "${btn.label}" cannot exceed 25 characters.`;
+    }
     if (btn.type === "url" && !(btn.value ?? "").startsWith("http")) {
       return `Website URL for "${btn.label}" must start with http:// or https://`;
     }
-    if (btn.type === "phone" && (btn.value ?? "").trim().length < 7) {
-      return `Phone number for "${btn.label}" is incomplete.`;
+    if (btn.type === "phone") {
+      const digits = (btn.value ?? "").replace(/[^\d]/g, "");
+      if (digits.length < 7 || digits.length > 15) {
+        return `Phone number for "${btn.label}" must include 7–15 digits.`;
+      }
     }
   }
   return null;
 }
-

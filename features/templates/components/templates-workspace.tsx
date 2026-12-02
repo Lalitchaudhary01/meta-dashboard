@@ -1,9 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { useMemo, useState } from "react";
 import {
   BookOpen,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Copy,
   Edit3,
@@ -11,6 +14,7 @@ import {
   FileText,
   Plus,
   RefreshCw,
+  Send,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -23,8 +27,6 @@ import { PageHeader } from "@/components/shared/page-header";
 import { SearchInput } from "@/components/shared/search-input";
 import { StatsCard } from "@/components/shared/stats-card";
 import { StatusBadge, type StatusTone } from "@/components/shared/status-badge";
-import { TemplateDetailsDrawer } from "./template-details-drawer";
-import { TemplateWizardModal } from "./template-wizard-modal";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -34,11 +36,17 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { crmActions, useCrmState } from "@/lib/crm-store";
-import { useToast } from "@/providers/toast-provider";
-import { getHeaderTypeLabel } from "../services/template.client.service";
 import { cn } from "@/lib/utils";
 import type { ManagedTemplate, TemplateStatus } from "@/types/modules";
+import { TEMPLATE_LANGUAGES } from "../constants/template.constants";
+import { useTemplatesManager } from "../hooks/use-templates-manager";
+import { getHeaderTypeLabel } from "../services/template.client.service";
+import type {
+  TemplateCategoryCode,
+  TemplateStatusCode,
+} from "../types/template.types";
+import { TemplateDetailsDrawer } from "./template-details-drawer";
+import { TemplateWizardModal } from "./template-wizard-modal";
 
 const STATUS_TONE: Record<TemplateStatus, StatusTone> = {
   Approved: "success",
@@ -49,16 +57,44 @@ const STATUS_TONE: Record<TemplateStatus, StatusTone> = {
   Disabled: "neutral",
 };
 
-type CategoryTab = "All" | "Marketing" | "Utility" | "Authentication";
+const CATEGORY_TABS: ReadonlyArray<{
+  code: "ALL" | TemplateCategoryCode;
+  label: string;
+}> = [
+  { code: "ALL", label: "All" },
+  { code: "MARKETING", label: "Marketing" },
+  { code: "UTILITY", label: "Utility" },
+  { code: "AUTHENTICATION", label: "Authentication" },
+];
 
 export function TemplatesWorkspace() {
-  const { templates } = useCrmState();
-  const { toast } = useToast();
-
-  const [categoryTab, setCategoryTab] = useState<CategoryTab>("All");
-  const [statusFilter, setStatusFilter] = useState<"all" | TemplateStatus>("all");
-  const [search, setSearch] = useState("");
-  const [syncing, setSyncing] = useState(false);
+  const {
+    items,
+    totalCount,
+    totalPages,
+    page,
+    pageSize,
+    setPage,
+    search,
+    setSearch,
+    categoryFilter,
+    setCategoryFilter,
+    statusFilter,
+    setStatusFilter,
+    languageFilter,
+    setLanguageFilter,
+    statusCounts,
+    environment,
+    loading,
+    saving,
+    syncing,
+    submittingId,
+    saveTemplate,
+    duplicateTemplate,
+    deleteTemplate,
+    submitTemplate,
+    syncStatuses,
+  } = useTemplatesManager();
 
   const [wizardOpen, setWizardOpen] = useState(false);
   const [editingTemplate, setEditingTemplate] = useState<ManagedTemplate | null>(
@@ -68,46 +104,13 @@ export function TemplatesWorkspace() {
   const [deleteTarget, setDeleteTarget] = useState<ManagedTemplate | null>(null);
   const [docsOpen, setDocsOpen] = useState(false);
 
-  const kpis = useMemo(
-    () => ({
-      total: templates.length,
-      approved: templates.filter((t) => t.status === "Approved").length,
-      pending: templates.filter((t) => t.status === "Pending").length,
-      rejected: templates.filter((t) => t.status === "Rejected").length,
-    }),
-    [templates]
-  );
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return templates.filter((t) => {
-      if (categoryTab !== "All" && t.category !== categoryTab) return false;
-      if (statusFilter !== "all" && t.status !== statusFilter) return false;
-      if (!q) return true;
-      return (
-        t.name.toLowerCase().includes(q) ||
-        t.body.toLowerCase().includes(q)
-      );
-    });
-  }, [templates, categoryTab, statusFilter, search]);
-
   const activeTemplate = useMemo(
-    () => templates.find((t) => t.id === activeTemplateId) ?? null,
-    [templates, activeTemplateId]
+    () => items.find((t) => t.id === activeTemplateId) ?? null,
+    [items, activeTemplateId]
   );
 
-  function handleSyncDemo() {
-    setSyncing(true);
-    window.setTimeout(() => {
-      setSyncing(false);
-      toast({
-        title: "Demo template sync checked",
-        description:
-          "Live Meta Cloud API synchronization requires connecting your WhatsApp Business Account.",
-        tone: "info",
-      });
-    }, 650);
-  }
+  const rangeStart = totalCount === 0 ? 0 : (page - 1) * pageSize + 1;
+  const rangeEnd = Math.min(totalCount, page * pageSize);
 
   const columns: DataTableColumn<ManagedTemplate>[] = [
     {
@@ -174,6 +177,8 @@ export function TemplatesWorkspace() {
           tpl.status === "Draft" ||
           tpl.status === "Rejected" ||
           tpl.status === "Paused";
+        const submittable =
+          tpl.status === "Draft" || tpl.status === "Rejected";
         return (
           <div
             className="flex items-center justify-end gap-1"
@@ -202,19 +207,22 @@ export function TemplatesWorkspace() {
                 <Edit3 className="h-3.5 w-3.5" />
               </Button>
             ) : null}
+            {submittable && environment.isConfigured ? (
+              <Button
+                variant="ghost"
+                size="icon"
+                disabled={submittingId === tpl.id}
+                onClick={() => void submitTemplate(tpl)}
+                aria-label={`Submit ${tpl.name} to Meta`}
+                className="h-7 w-7 text-primary hover:text-primary"
+              >
+                <Send className="h-3.5 w-3.5" />
+              </Button>
+            ) : null}
             <Button
               variant="ghost"
               size="icon"
-              onClick={() => {
-                const copy = crmActions.duplicateTemplate(tpl.id);
-                if (copy) {
-                  toast({
-                    title: "Template duplicated",
-                    description: `Created draft "${copy.name}".`,
-                    tone: "success",
-                  });
-                }
-              }}
+              onClick={() => void duplicateTemplate(tpl)}
               aria-label={`Duplicate ${tpl.name}`}
               className="h-7 w-7"
             >
@@ -239,11 +247,29 @@ export function TemplatesWorkspace() {
     <div className="space-y-5">
       <PageHeader
         title="Message Templates"
-        description="Create, organize and manage your WhatsApp message templates."
+        description="Create, organize, submit, and synchronize your WhatsApp message templates."
         badge={
-          <span className="inline-flex items-center rounded-md bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-            Demo Repository
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full",
+                  environment.isConfigured ? "bg-success" : "bg-warning"
+                )}
+              />
+              {environment.isConfigured
+                ? "Meta Templates Ready"
+                : "Meta API Not Configured"}
+            </span>
+            {!environment.isConfigured ? (
+              <Link
+                href="/dashboard/channels/whatsapp"
+                className="text-[11px] font-medium text-primary hover:underline"
+              >
+                Connect Account
+              </Link>
+            ) : null}
+          </div>
         }
         actions={
           <>
@@ -254,13 +280,18 @@ export function TemplatesWorkspace() {
               className="h-8 gap-1.5 text-xs"
             >
               <BookOpen className="h-3.5 w-3.5 text-tertiary" />
-              <span>View Documentation</span>
+              <span>View Guidelines</span>
             </Button>
             <Button
               variant="outline"
               size="sm"
-              disabled={syncing}
-              onClick={handleSyncDemo}
+              disabled={syncing || !environment.isConfigured}
+              onClick={() => void syncStatuses()}
+              title={
+                environment.isConfigured
+                  ? "Sync template approval statuses with Meta Cloud API"
+                  : environment.reason ?? "Configure Meta credentials first"
+              }
               className="h-8 gap-1.5 text-xs"
             >
               <RefreshCw
@@ -269,7 +300,7 @@ export function TemplatesWorkspace() {
                   syncing && "animate-spin text-primary"
                 )}
               />
-              <span>Sync Templates</span>
+              <span>{syncing ? "Syncing..." : "Sync Templates"}</span>
             </Button>
             <Button
               size="sm"
@@ -290,34 +321,34 @@ export function TemplatesWorkspace() {
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <StatsCard
           label="Total Templates"
-          value={kpis.total}
+          value={statusCounts.total}
           helperText="All categories & drafts"
           icon={FileText}
         />
         <StatsCard
           label="Approved"
-          value={kpis.approved}
-          helperText="Ready for campaigns & inbox"
+          value={statusCounts.approved}
+          helperText="Ready for inbox & campaigns"
           icon={CheckCircle2}
           tone="success"
         />
         <StatsCard
           label="Pending Approval"
-          value={kpis.pending}
+          value={statusCounts.pending}
           helperText="Awaiting Meta review"
           icon={Clock}
           tone="warning"
         />
         <StatsCard
           label="Rejected"
-          value={kpis.rejected}
+          value={statusCounts.rejected}
           helperText="Requires copy updates"
           icon={XCircle}
           tone="danger"
         />
       </div>
 
-      {/* Category Tabs + Table */}
+      {/* Category Tabs + Filters + Table */}
       <Card>
         <DataTableToolbar
           left={
@@ -327,23 +358,21 @@ export function TemplatesWorkspace() {
                 aria-label="Template categories"
                 className="inline-flex rounded-md border border-border bg-background p-0.5"
               >
-                {(
-                  ["All", "Marketing", "Utility", "Authentication"] as const
-                ).map((cat) => (
+                {CATEGORY_TABS.map((cat) => (
                   <button
-                    key={cat}
+                    key={cat.code}
                     role="tab"
                     type="button"
-                    aria-selected={categoryTab === cat}
-                    onClick={() => setCategoryTab(cat)}
+                    aria-selected={categoryFilter === cat.code}
+                    onClick={() => setCategoryFilter(cat.code)}
                     className={cn(
                       "rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
-                      categoryTab === cat
+                      categoryFilter === cat.code
                         ? "bg-card text-foreground shadow-xs"
                         : "text-muted-foreground hover:text-foreground"
                     )}
                   >
-                    {cat}
+                    {cat.label}
                   </button>
                 ))}
               </div>
@@ -352,20 +381,34 @@ export function TemplatesWorkspace() {
                 onChange={setSearch}
                 placeholder="Search template name or body..."
                 ariaLabel="Search templates"
-                className="w-full sm:w-60"
+                className="w-full sm:w-56"
               />
               <FilterDropdown
                 label="Status"
                 value={statusFilter}
-                onChange={(v) => setStatusFilter(v as "all" | TemplateStatus)}
+                onChange={(v) =>
+                  setStatusFilter(v as "ALL" | TemplateStatusCode)
+                }
                 options={[
-                  { value: "all", label: "All Statuses" },
-                  { value: "Approved", label: "Approved" },
-                  { value: "Pending", label: "Pending" },
-                  { value: "Draft", label: "Draft" },
-                  { value: "Rejected", label: "Rejected" },
-                  { value: "Paused", label: "Paused" },
-                  { value: "Disabled", label: "Disabled" },
+                  { value: "ALL", label: "All Statuses" },
+                  { value: "APPROVED", label: "Approved" },
+                  { value: "PENDING", label: "Pending" },
+                  { value: "DRAFT", label: "Draft" },
+                  { value: "REJECTED", label: "Rejected" },
+                  { value: "PAUSED", label: "Paused" },
+                  { value: "DISABLED", label: "Disabled" },
+                ]}
+              />
+              <FilterDropdown
+                label="Language"
+                value={languageFilter}
+                onChange={setLanguageFilter}
+                options={[
+                  { value: "ALL", label: "All Languages" },
+                  ...TEMPLATE_LANGUAGES.map((l) => ({
+                    value: l.code,
+                    label: l.label,
+                  })),
                 ]}
               />
             </>
@@ -373,7 +416,7 @@ export function TemplatesWorkspace() {
         />
 
         <DataTable
-          rows={filtered}
+          rows={items}
           columns={columns}
           getRowId={(t) => t.id}
           onRowClick={(t) => setActiveTemplateId(t.id)}
@@ -381,12 +424,52 @@ export function TemplatesWorkspace() {
           emptyState={
             <EmptyState
               icon={FileText}
-              title="No templates match your filters"
-              description="Create a new WhatsApp template or clear your category filter."
-              badgeText="Empty"
+              title={
+                loading
+                  ? "Loading templates..."
+                  : "No templates match your filters"
+              }
+              description={
+                loading
+                  ? "Fetching workspace templates..."
+                  : "Create a new WhatsApp template draft or clear your filters."
+              }
+              badgeText={loading ? "Loading" : "Empty"}
             />
           }
         />
+
+        {/* Pagination */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3 text-xs text-muted-foreground">
+          <span className="tabular-nums">
+            Showing {rangeStart}–{rangeEnd} of {totalCount} templates
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page <= 1 || loading}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="h-7 gap-1 px-2.5 text-xs"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>Previous</span>
+            </Button>
+            <span className="px-2 tabular-nums">
+              Page {page} of {totalPages}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page >= totalPages || loading}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="h-7 gap-1 px-2.5 text-xs"
+            >
+              <span>Next</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
       </Card>
 
       {/* Wizard */}
@@ -394,32 +477,20 @@ export function TemplatesWorkspace() {
         open={wizardOpen}
         onOpenChange={setWizardOpen}
         editingTemplate={editingTemplate}
-        onSaveTemplate={(payload) => {
-          if (editingTemplate) {
-            crmActions.updateTemplate(editingTemplate.id, payload);
-            toast({
-              title: "Template updated",
-              description: `"${payload.name}" saved.`,
-              tone: "success",
-            });
-          } else {
-            crmActions.createTemplate(payload);
-            toast({
-              title:
-                payload.status === "Pending"
-                  ? "Submitted for review (Demo)"
-                  : "Template draft saved",
-              description: `"${payload.name}" added to your template library.`,
-              tone: "success",
-            });
-          }
-        }}
+        metaConfigured={environment.isConfigured}
+        saving={saving}
+        onSaveTemplate={(payload) => saveTemplate(editingTemplate, payload)}
       />
 
       {/* Details Drawer */}
       <TemplateDetailsDrawer
         template={activeTemplate}
         open={Boolean(activeTemplate)}
+        metaConfigured={environment.isConfigured}
+        submitting={Boolean(
+          activeTemplate && submittingId === activeTemplate.id
+        )}
+        syncing={syncing}
         onOpenChange={(open) => {
           if (!open) setActiveTemplateId(null);
         }}
@@ -428,14 +499,13 @@ export function TemplatesWorkspace() {
           setWizardOpen(true);
         }}
         onDuplicate={(tpl) => {
-          const copy = crmActions.duplicateTemplate(tpl.id);
-          if (copy) {
-            toast({
-              title: "Template duplicated",
-              description: `Created "${copy.name}".`,
-              tone: "success",
-            });
-          }
+          void duplicateTemplate(tpl);
+        }}
+        onSubmitToMeta={(tpl) => {
+          void submitTemplate(tpl);
+        }}
+        onRefreshStatus={(tpl) => {
+          void syncStatuses(tpl.id);
         }}
         onDeleteRequest={(tpl) => setDeleteTarget(tpl)}
       />
@@ -447,14 +517,15 @@ export function TemplatesWorkspace() {
           if (!open) setDeleteTarget(null);
         }}
         title={`Delete "${deleteTarget?.name ?? "template"}"?`}
-        description="Removes this template from your ConnectFlow demo library."
+        description="Removes this template from your ConnectFlow workspace and, if synced, attempts removal in Meta WhatsApp Manager."
         confirmLabel="Delete Template"
         destructive
         onConfirm={() => {
           if (!deleteTarget) return;
-          crmActions.deleteTemplate(deleteTarget.id);
-          if (activeTemplateId === deleteTarget.id) setActiveTemplateId(null);
-          toast({ title: `Deleted "${deleteTarget.name}"`, tone: "info" });
+          const target = deleteTarget;
+          if (activeTemplateId === target.id) setActiveTemplateId(null);
+          setDeleteTarget(null);
+          void deleteTemplate(target);
         }}
       />
 
@@ -470,22 +541,23 @@ export function TemplatesWorkspace() {
           <ul className="space-y-2 text-xs text-muted-foreground list-disc pl-4 leading-relaxed">
             <li>
               <strong>Template Names:</strong> Lowercase letters, digits, and
-              underscores only (e.g. <code className="font-mono">order_update_v1</code>).
+              underscores only (e.g.{" "}
+              <code className="font-mono">order_update_v1</code>).
             </li>
             <li>
               <strong>Categories:</strong> Marketing (promotional), Utility
               (order/account updates), Authentication (OTP codes).
             </li>
             <li>
-              <strong>Variables:</strong> Sequential placeholders like{" "}
+              <strong>Variables:</strong> Sequential placeholders starting at{" "}
               <code className="font-mono">{`{{1}}`}</code>,{" "}
-              <code className="font-mono">{`{{2}}`}</code> with sample values for
-              Meta review.
+              <code className="font-mono">{`{{2}}`}</code> with sample values
+              required before Meta submission.
             </li>
             <li>
-              <strong>Meta Integration:</strong> Live template synchronization
-              and approval status webhooks activate once your WhatsApp Business
-              Account is connected.
+              <strong>Meta Integration:</strong> Live submission, rejection
+              reasons, and approval status synchronization require connected WABA
+              credentials. Local Draft creation works anytime.
             </li>
           </ul>
         </DialogContent>
@@ -493,4 +565,3 @@ export function TemplatesWorkspace() {
     </div>
   );
 }
-

@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   Clock,
   MoreHorizontal,
@@ -35,9 +36,16 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Select } from "@/components/ui/select";
-import { crmActions, useCrmState } from "@/lib/crm-store";
+import { useCrmState } from "@/lib/crm-store";
 import { formatNumber } from "@/lib/utils";
 import { useToast } from "@/providers/toast-provider";
+import {
+  bulkUpdateMemberRoleAction,
+  inviteMemberAction,
+  removeMemberAction,
+  resendInvitationAction,
+  updateMemberAction,
+} from "../actions/team.action";
 import { buildTeamMembersCsv } from "../services/team.service";
 import { triggerCsvDownload } from "@/lib/utils";
 import type { MemberStatus, TeamMember } from "@/types/admin";
@@ -61,6 +69,7 @@ function statusTone(
 }
 
 export function TeamWorkspace() {
+  const router = useRouter();
   const { teamMembers, roles } = useCrmState();
   const { toast } = useToast();
 
@@ -73,9 +82,12 @@ export function TeamWorkspace() {
   const [page, setPage] = useState(1);
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [bulkRoleId, setBulkRoleId] = useState("role-agent");
+  const defaultAgentRoleId =
+    roles.find((r) => r.name.toUpperCase() === "AGENT")?.id ?? roles[0]?.id ?? "";
+  const [bulkRoleId, setBulkRoleId] = useState(defaultAgentRoleId);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [activeMemberId, setActiveMemberId] = useState<string | null>(null);
+  const [mutating, setMutating] = useState(false);
 
   const activeMember = useMemo(
     () => teamMembers.find((m) => m.id === activeMemberId) ?? null,
@@ -211,11 +223,13 @@ export function TeamWorkspace() {
     });
   };
 
-  const handleBulkRoleUpdate = () => {
-    if (selectedIds.length === 0) return;
-    const targetRole = roles.find((r) => r.id === bulkRoleId);
+  const handleBulkRoleUpdate = async () => {
+    if (selectedIds.length === 0 || mutating) return;
+    const effectiveRoleId = bulkRoleId || defaultAgentRoleId;
+    const targetRole = roles.find((r) => r.id === effectiveRoleId);
     if (!targetRole) return;
     const eligibleIds = selectedIds.filter((id) => {
+      if (id.startsWith("inv:")) return false;
       const m = teamMembers.find((item) => item.id === id);
       return m && !m.isCurrentUser;
     });
@@ -223,23 +237,132 @@ export function TeamWorkspace() {
     if (eligibleIds.length === 0) {
       toast({
         title: "Self-role change skipped",
-        description: "Your active Admin role cannot be modified in bulk.",
+        description: "Select other active members to update roles in bulk.",
         tone: "info",
       });
       return;
     }
 
-    crmActions.bulkUpdateMemberRole(
-      eligibleIds,
-      targetRole.id,
-      targetRole.name
-    );
-    setSelectedIds([]);
-    toast({
-      title: "Bulk role updated",
-      description: `Assigned ${targetRole.name} to ${eligibleIds.length} member(s).`,
-      tone: "success",
-    });
+    setMutating(true);
+    try {
+      const res = await bulkUpdateMemberRoleAction({
+        memberIds: eligibleIds,
+        roleId: targetRole.id,
+      });
+      if (!res.success) {
+        toast({
+          title: "Bulk role update failed",
+          description: res.error ?? "Permission denied or invalid role.",
+          tone: "danger",
+        });
+        return;
+      }
+      setSelectedIds([]);
+      toast({
+        title: "Bulk role updated",
+        description: `Assigned ${targetRole.name} to ${res.data?.updatedCount ?? eligibleIds.length} member(s).`,
+        tone: "success",
+      });
+      router.refresh();
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleUpdateMember = async (
+    id: string,
+    patch: Partial<TeamMember>
+  ) => {
+    if (mutating) return;
+    setMutating(true);
+    try {
+      const statusMap: Record<
+        TeamMember["status"],
+        "ACTIVE" | "INVITED" | "PENDING" | "SUSPENDED" | "INACTIVE"
+      > = {
+        Active: "ACTIVE",
+        Invited: "INVITED",
+        Pending: "PENDING",
+        Suspended: "SUSPENDED",
+        Inactive: "INACTIVE",
+      };
+      const res = await updateMemberAction({
+        memberId: id,
+        ...(patch.name ? { name: patch.name } : {}),
+        ...(patch.department ? { department: patch.department } : {}),
+        ...(patch.roleId ? { roleId: patch.roleId } : {}),
+        ...(patch.status ? { status: statusMap[patch.status] } : {}),
+      });
+      if (!res.success) {
+        toast({
+          title: "Member update failed",
+          description: res.error ?? "Could not update workspace member.",
+          tone: "danger",
+        });
+        return;
+      }
+      toast({
+        title: "Member updated",
+        description: "Workspace member details saved.",
+        tone: "success",
+      });
+      router.refresh();
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleRemoveMember = async (id: string, displayName?: string) => {
+    if (mutating) return;
+    setMutating(true);
+    try {
+      const res = await removeMemberAction({ id });
+      if (!res.success) {
+        toast({
+          title: "Remove failed",
+          description: res.error ?? "Could not remove member.",
+          tone: "danger",
+        });
+        return;
+      }
+      setSelectedIds((prev) => prev.filter((item) => item !== id));
+      toast({
+        title: id.startsWith("inv:") ? "Invitation cancelled" : "Member removed",
+        description: displayName
+          ? `${displayName} was removed from the organization.`
+          : "Member removed from workspace directory.",
+        tone: "success",
+      });
+      router.refresh();
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleResendInvite = async (member: TeamMember) => {
+    if (mutating) return;
+    setMutating(true);
+    try {
+      const res = await resendInvitationAction({ id: member.id });
+      if (!res.success) {
+        toast({
+          title: "Resend failed",
+          description: res.error ?? "Could not resend invitation.",
+          tone: "danger",
+        });
+        return;
+      }
+      toast({
+        title: "Invitation resent",
+        description: res.data?.inviteUrl
+          ? `New invite link generated for ${member.email} (logged to server console).`
+          : `New invitation email dispatched to ${member.email}.`,
+        tone: "success",
+      });
+      router.refresh();
+    } finally {
+      setMutating(false);
+    }
   };
 
   const columns: DataTableColumn<TeamMember>[] = [
@@ -362,44 +485,24 @@ export function TeamWorkspace() {
                 View Details
               </DropdownMenuItem>
               {row.status === "Invited" || row.status === "Pending" ? (
-                <DropdownMenuItem
-                  onClick={() => {
-                    crmActions.updateMember(row.id, {
-                      lastActive: "Invite resent just now",
-                    });
-                    toast({
-                      title: "Invitation resent",
-                      description: `Resent demo workspace invite to ${row.email}.`,
-                      tone: "success",
-                    });
-                  }}
-                >
+                <DropdownMenuItem onClick={() => void handleResendInvite(row)}>
                   Resend Invitation
                 </DropdownMenuItem>
               ) : null}
               {row.status === "Active" && !row.isCurrentUser ? (
                 <DropdownMenuItem
-                  onClick={() => {
-                    crmActions.updateMember(row.id, { status: "Suspended" });
-                    toast({
-                      title: "Member suspended",
-                      description: `${row.name} is now suspended.`,
-                    });
-                  }}
+                  onClick={() =>
+                    void handleUpdateMember(row.id, { status: "Suspended" })
+                  }
                 >
                   Suspend Member
                 </DropdownMenuItem>
               ) : null}
               {(row.status === "Suspended" || row.status === "Inactive") && (
                 <DropdownMenuItem
-                  onClick={() => {
-                    crmActions.updateMember(row.id, { status: "Active" });
-                    toast({
-                      title: "Member reactivated",
-                      description: `${row.name} has been restored to Active.`,
-                      tone: "success",
-                    });
-                  }}
+                  onClick={() =>
+                    void handleUpdateMember(row.id, { status: "Active" })
+                  }
                 >
                   Reactivate Member
                 </DropdownMenuItem>
@@ -409,14 +512,7 @@ export function TeamWorkspace() {
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
                     className="text-danger focus:text-danger"
-                    onClick={() => {
-                      crmActions.removeMember(row.id);
-                      setSelectedIds((prev) => prev.filter((i) => i !== row.id));
-                      toast({
-                        title: "Member removed",
-                        description: `${row.name} was removed from the workspace.`,
-                      });
-                    }}
+                    onClick={() => void handleRemoveMember(row.id, row.name)}
                   >
                     Remove Member
                   </DropdownMenuItem>
@@ -553,8 +649,13 @@ export function TeamWorkspace() {
                     </option>
                   ))}
                 </Select>
-                <Button type="button" size="sm" onClick={handleBulkRoleUpdate}>
-                  Update Role
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={mutating}
+                  onClick={() => void handleBulkRoleUpdate()}
+                >
+                  {mutating ? "Updating..." : "Update Role"}
                 </Button>
                 <Button
                   type="button"
@@ -621,21 +722,23 @@ export function TeamWorkspace() {
         onOpenChange={setInviteOpen}
         roles={roles}
         existingEmails={teamMembers.map((m) => m.email)}
-        onInvite={(values, roleName) => {
-          const invited = crmActions.inviteMember({
+        onInvite={async (values, roleName) => {
+          const res = await inviteMemberAction({
             name: values.name,
             email: values.email,
             roleId: values.roleId,
-            roleName,
             department: values.department,
-            invitationMessage: values.invitationMessage || undefined,
+            invitationMessage: values.invitationMessage,
           });
-          toast({
-            title: "Invitation sent",
-            description: `${invited.name} (${invited.email}) was invited as ${roleName}.`,
-            tone: "success",
-          });
-          return invited;
+          if (res.success) {
+            toast({
+              title: "Invitation created",
+              description: `${values.email} was invited as ${roleName}.`,
+              tone: "success",
+            });
+            router.refresh();
+          }
+          return res;
         }}
       />
 
@@ -646,32 +749,9 @@ export function TeamWorkspace() {
           if (!open) setActiveMemberId(null);
         }}
         roles={roles}
-        onUpdateMember={(id, patch) => {
-          crmActions.updateMember(id, patch);
-          toast({
-            title: "Member updated",
-            description: "Workspace member details were updated.",
-            tone: "success",
-          });
-        }}
-        onRemoveMember={(id) => {
-          crmActions.removeMember(id);
-          setSelectedIds((prev) => prev.filter((item) => item !== id));
-          toast({
-            title: "Member removed",
-            description: "Member removed from workspace directory.",
-          });
-        }}
-        onResendInvite={(member) => {
-          crmActions.updateMember(member.id, {
-            lastActive: "Invite resent just now",
-          });
-          toast({
-            title: "Invitation resent",
-            description: `Simulated resend completed for ${member.email}.`,
-            tone: "success",
-          });
-        }}
+        onUpdateMember={handleUpdateMember}
+        onRemoveMember={(id) => handleRemoveMember(id)}
+        onResendInvite={handleResendInvite}
       />
     </div>
   );

@@ -14,11 +14,17 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Select } from "@/components/ui/select";
 import { triggerCsvDownload } from "@/lib/utils";
+import type { ActionResult } from "@/types/api";
+import {
+  MAX_CSV_IMPORT_BYTES,
+  MAX_CSV_IMPORT_ROWS,
+} from "../schemas/contact.schema";
 import {
   parseCsvText,
   validateCsvImportRows,
   type CsvColumnMapping,
 } from "../services/contact.client.service";
+import type { ImportContactsSummary } from "../types/contact.types";
 import { cn } from "@/lib/utils";
 import type { Contact, CsvImportParsedRow } from "@/types/crm";
 
@@ -41,7 +47,21 @@ interface ContactImportModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   existingContacts: readonly Contact[];
-  onConfirmImport: (contactsToCreate: Omit<Contact, "id">[]) => void;
+  onConfirmImport: (payload: {
+    fileName: string;
+    fileSizeBytes: number;
+    optInDefault: "pending";
+    rows: Array<{
+      name: string;
+      countryCode: string;
+      phone: string;
+      email: string;
+      company: string;
+      city: string;
+      country: string;
+      tags: string[];
+    }>;
+  }) => Promise<ActionResult<ImportContactsSummary>>;
 }
 
 export function ContactImportModal({
@@ -52,10 +72,13 @@ export function ContactImportModal({
 }: ContactImportModalProps) {
   const [step, setStep] = useState(1);
   const [fileName, setFileName] = useState("");
+  const [fileSizeBytes, setFileSizeBytes] = useState(0);
   const [headers, setHeaders] = useState<string[]>([]);
   const [parsedRows, setParsedRows] = useState<CsvImportParsedRow[]>([]);
   const [consentAcknowledged, setConsentAcknowledged] = useState(false);
   const [importProgress, setImportProgress] = useState(0);
+  const [importing, setImporting] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const [mapping, setMapping] = useState<CsvColumnMapping>({
     name: "",
@@ -68,9 +91,28 @@ export function ContactImportModal({
     tags: "",
   });
 
-  function loadCsvContent(text: string, sourceFileName: string) {
+  function loadCsvContent(text: string, sourceFileName: string, sizeBytes?: number) {
+    setErrorBanner(null);
+    const bytes = sizeBytes ?? new Blob([text]).size;
+    if (bytes > MAX_CSV_IMPORT_BYTES) {
+      setErrorBanner("CSV file exceeds the 2 MB maximum size limit.");
+      return;
+    }
+
     const result = parseCsvText(text);
+    if (result.rows.length === 0) {
+      setErrorBanner("CSV file contains no data rows.");
+      return;
+    }
+    if (result.rows.length > MAX_CSV_IMPORT_ROWS) {
+      setErrorBanner(
+        `CSV file has ${result.rows.length} rows, exceeding the maximum ${MAX_CSV_IMPORT_ROWS} rows per import.`
+      );
+      return;
+    }
+
     setFileName(sourceFileName);
+    setFileSizeBytes(bytes);
     setHeaders(result.headers);
     setParsedRows(result.rows);
 
@@ -96,10 +138,14 @@ export function ContactImportModal({
   function handleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_CSV_IMPORT_BYTES) {
+      setErrorBanner("CSV file exceeds the 2 MB maximum size limit.");
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
-        loadCsvContent(reader.result, file.name);
+        loadCsvContent(reader.result, file.name, file.size);
       }
     };
     reader.readAsText(file);
@@ -124,43 +170,41 @@ export function ContactImportModal({
     triggerCsvDownload("contact-import-issues.csv", [header, ...lines].join("\n"));
   }
 
-  function handleExecuteImport() {
+  async function handleExecuteImport() {
+    if (importing) return;
+    setErrorBanner(null);
+    setImporting(true);
     setImportProgress(45);
-    const today = "2026-12-02";
-    const batch: Omit<Contact, "id">[] = validRows.map((row) => ({
-      name: row.name,
-      countryCode: row.countryCode,
-      phone: row.phone,
-      email: row.email,
-      company: row.company,
-      city: row.city,
-      country: row.country,
-      tags: row.tags,
-      groupIds: [],
-      // Contact Safety: never assume marketing consent from CSV import alone.
-      optInStatus: "pending",
-      optInSource: `CSV Import (${fileName || "Uploaded file"})`,
-      optInUpdatedAt: today,
-      leadStatus: "new",
-      createdAt: today,
-      lastInteractionAt: today,
-      notes: [],
-      activities: [
-        {
-          id: `act-imp-${row.rowIndex}`,
-          title: "Imported via CSV",
-          description: "Added with Pending opt-in status.",
-          timestamp: "Just now",
-          type: "opt_in",
-        },
-      ],
-    }));
+    try {
+      const res = await onConfirmImport({
+        fileName: fileName || "csv-import.csv",
+        fileSizeBytes: Math.max(1, fileSizeBytes),
+        optInDefault: "pending",
+        rows: validRows.map((row) => ({
+          name: row.name,
+          countryCode: row.countryCode,
+          phone: row.phone,
+          email: row.email,
+          company: row.company,
+          city: row.city,
+          country: row.country,
+          tags: row.tags,
+        })),
+      });
 
-    setImportProgress(100);
-    onConfirmImport(batch);
-    onOpenChange(false);
-    setStep(1);
-    setConsentAcknowledged(false);
+      if (!res.success) {
+        setImportProgress(0);
+        setErrorBanner(res.error ?? "Contact import failed.");
+        return;
+      }
+
+      setImportProgress(100);
+      onOpenChange(false);
+      setStep(1);
+      setConsentAcknowledged(false);
+    } finally {
+      setImporting(false);
+    }
   }
 
   return (
@@ -200,6 +244,12 @@ export function ContactImportModal({
           );
         })}
       </div>
+
+      {errorBanner ? (
+        <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+          {errorBanner}
+        </div>
+      ) : null}
 
       {/* Step 1: Upload */}
       {step === 1 ? (
@@ -498,10 +548,12 @@ export function ContactImportModal({
             <Button
               type="button"
               size="sm"
-              disabled={validRows.length === 0 || !consentAcknowledged}
-              onClick={handleExecuteImport}
+              disabled={validRows.length === 0 || !consentAcknowledged || importing}
+              onClick={() => void handleExecuteImport()}
             >
-              Import {validRows.length} Contact(s)
+              {importing
+                ? "Importing..."
+                : `Import ${validRows.length} Contact(s)`}
             </Button>
           )}
         </div>

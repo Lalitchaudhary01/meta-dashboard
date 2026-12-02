@@ -1,7 +1,8 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import {
+  AlertCircle,
   Archive,
   ArrowLeft,
   Check,
@@ -14,6 +15,7 @@ import {
   MoreHorizontal,
   PanelRightOpen,
   Paperclip,
+  RefreshCw,
   Reply,
   RotateCcw,
   Search,
@@ -21,6 +23,7 @@ import {
   ShieldAlert,
   Smile,
   Sparkles,
+  Video,
   X,
 } from "lucide-react";
 import { ContactAvatar } from "@/components/shared/contact-avatar";
@@ -47,44 +50,63 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
-import { WHATSAPP_TEMPLATES } from "@/config/crm-demo-data";
 import { inboxMessageSchema } from "../schemas/inbox.schema";
 import { renderTemplateBody } from "@/features/campaigns";
 import { formatFullPhone } from "@/features/contacts";
 import { getServiceWindowStatus } from "../services/inbox.client.service";
 import { cn } from "@/lib/utils";
+import type { ManagedTemplate } from "@/types/modules";
 import type {
   Contact,
   Conversation,
   InboxMessage,
   MessageAttachment,
-  WhatsAppTemplate,
 } from "@/types/crm";
 
 const EMOJI_PRESETS = ["👋", "✅", "🙏", "📦", "🎉", "⏱️", "📄", "👍"] as const;
 
+export interface OutboundComposerPayload {
+  text: string;
+  templateId?: string;
+  templateName?: string;
+  replyTo?: InboxMessage["replyTo"];
+  attachment?: MessageAttachment & {
+    mimeType?: string;
+    fileSizeBytes?: number;
+  };
+}
+
 interface ChatWindowPanelProps {
   conversation: Conversation | null;
   contact: Contact | null;
+  templates: readonly ManagedTemplate[];
+  metaStatusLabel: string;
+  metaStatusTone?: "success" | "warning" | "danger" | "neutral";
+  isSending?: boolean;
+  retryingMessageId?: string | null;
   onBackToList?: () => void;
   onOpenCustomerDrawer?: () => void;
-  onSendMessage: (params: {
-    text: string;
-    attachment?: MessageAttachment;
-    templateName?: string;
-    replyTo?: InboxMessage["replyTo"];
-  }) => void;
+  onSendMessage: (params: OutboundComposerPayload) => Promise<void> | void;
+  onRetryMessage?: (messageId: string) => void;
   onMarkUnread: () => void;
   onArchive: () => void;
   onToggleClosed: () => void;
 }
 
+const emptySubscribe = () => () => {};
+
 export function ChatWindowPanel({
   conversation,
   contact,
+  templates,
+  metaStatusLabel,
+  metaStatusTone = "warning",
+  isSending = false,
+  retryingMessageId = null,
   onBackToList,
   onOpenCustomerDrawer,
   onSendMessage,
+  onRetryMessage,
   onMarkUnread,
   onArchive,
   onToggleClosed,
@@ -92,18 +114,30 @@ export function ChatWindowPanel({
   const [composerText, setComposerText] = useState("");
   const [composerError, setComposerError] = useState<string | null>(null);
   const [replyTarget, setReplyTarget] = useState<InboxMessage | null>(null);
-  const [pendingAttachment, setPendingAttachment] =
-    useState<MessageAttachment | null>(null);
+  const [pendingAttachment, setPendingAttachment] = useState<
+    OutboundComposerPayload["attachment"] | null
+  >(null);
   const [inChatSearchOpen, setInChatSearchOpen] = useState(false);
   const [inChatQuery, setInChatQuery] = useState("");
   const [templateDialogOpen, setTemplateDialogOpen] = useState(false);
+  const [mediaDialogOpen, setMediaDialogOpen] = useState(false);
+  const [mediaType, setMediaType] = useState<MessageAttachment["type"]>("image");
+  const [mediaUrlInput, setMediaUrlInput] = useState("");
+  const [mediaFileNameInput, setMediaFileNameInput] = useState("");
+  const [mediaCaptionInput, setMediaCaptionInput] = useState("");
+
+  const clientMinuteIso = useSyncExternalStore(
+    emptySubscribe,
+    () => new Date(Math.floor(Date.now() / 60000) * 60000).toISOString(),
+    () => conversation?.serviceWindowExpiresAt ?? "1970-01-01T00:00:00.000Z"
+  );
 
   const serviceWindow = useMemo(
     () =>
       conversation
-        ? getServiceWindowStatus(conversation.lastCustomerMessageAt)
+        ? getServiceWindowStatus(conversation.lastCustomerMessageAt, clientMinuteIso)
         : null,
-    [conversation]
+    [conversation, clientMinuteIso]
   );
 
   const visibleMessages = useMemo(() => {
@@ -123,7 +157,7 @@ export function ChatWindowPanel({
         </p>
         <p className="mt-1 max-w-xs text-xs text-muted-foreground">
           Choose a WhatsApp thread on the left to inspect messages, customer
-          context, and demo replies.
+          context, and dispatch replies.
         </p>
       </section>
     );
@@ -132,7 +166,8 @@ export function ChatWindowPanel({
   const isClosed = conversation.status === "closed";
   const windowExpired = serviceWindow ? !serviceWindow.isOpen : false;
 
-  function handleSend() {
+  async function handleSend() {
+    if (isSending) return;
     if (windowExpired && !pendingAttachment) {
       setComposerError(
         "24-hour window expired. Select an approved WhatsApp template to re-engage."
@@ -148,7 +183,7 @@ export function ChatWindowPanel({
       }
     }
 
-    onSendMessage({
+    await onSendMessage({
       text: composerText.trim(),
       attachment: pendingAttachment ?? undefined,
       replyTo: replyTarget
@@ -166,7 +201,8 @@ export function ChatWindowPanel({
     setPendingAttachment(null);
   }
 
-  function handleSendTemplate(template: WhatsAppTemplate) {
+  async function handleSendTemplate(template: ManagedTemplate) {
+    if (isSending || template.status !== "Approved") return;
     const rendered = renderTemplateBody(
       template,
       {
@@ -176,33 +212,54 @@ export function ChatWindowPanel({
       },
       contact ?? undefined
     );
-    onSendMessage({
+    await onSendMessage({
       text: rendered,
+      templateId: template.id,
       templateName: template.name,
     });
     setTemplateDialogOpen(false);
     setComposerError(null);
   }
 
-  function attachDemoFile(type: MessageAttachment["type"]) {
-    const samples: Record<MessageAttachment["type"], MessageAttachment> = {
-      image: {
-        type: "image",
-        fileName: "winter-catalog-preview.png",
-        fileSize: "1.4 MB",
-      },
-      document: {
-        type: "document",
-        fileName: "Order-Summary-2026.pdf",
-        fileSize: "312 KB",
-      },
-      audio: {
-        type: "audio",
-        fileName: "voice-note-00m18s.ogg",
-        fileSize: "94 KB",
-      },
+  function openMediaModal(type: MessageAttachment["type"]) {
+    setMediaType(type);
+    setMediaUrlInput("");
+    setMediaFileNameInput(
+      type === "image"
+        ? "image.jpg"
+        : type === "video"
+          ? "video.mp4"
+          : type === "audio"
+            ? "voice.ogg"
+            : "document.pdf"
+    );
+    setMediaCaptionInput("");
+    setMediaDialogOpen(true);
+  }
+
+  function handleAttachMedia(event: React.FormEvent) {
+    event.preventDefault();
+    const url = mediaUrlInput.trim();
+    if (!url.startsWith("https://")) {
+      setComposerError("Meta Cloud API requires a public HTTPS media URL.");
+      return;
+    }
+    const mimeByType: Record<MessageAttachment["type"], string> = {
+      image: "image/jpeg",
+      video: "video/mp4",
+      audio: "audio/ogg",
+      document: "application/pdf",
     };
-    setPendingAttachment(samples[type]);
+    setPendingAttachment({
+      type: mediaType,
+      fileName: mediaFileNameInput.trim() || `${mediaType}-attachment`,
+      fileSize: "HTTPS Media",
+      mimeType: mimeByType[mediaType],
+      fileSizeBytes: 1024,
+      mediaUrl: url,
+      caption: mediaCaptionInput.trim() || undefined,
+    });
+    setMediaDialogOpen(false);
     setComposerError(null);
   }
 
@@ -240,8 +297,8 @@ export function ChatWindowPanel({
                 {contact.name}
               </h2>
               <StatusBadge
-                label={isClosed ? "Closed" : "Demo Mode"}
-                tone={isClosed ? "neutral" : "info"}
+                label={isClosed ? "Closed" : metaStatusLabel}
+                tone={isClosed ? "neutral" : metaStatusTone}
                 withDot={!isClosed}
               />
             </div>
@@ -357,7 +414,9 @@ export function ChatWindowPanel({
           </span>
           <div className="flex items-center gap-2">
             <span className="text-[11px] opacity-80">
-              Demo simulation · not sent to live Meta API
+              {conversation.whatsappAccountId
+                ? "WhatsApp Cloud API linked"
+                : "No WhatsApp account linked"}
             </span>
             {!serviceWindow.isOpen ? (
               <Button
@@ -380,12 +439,12 @@ export function ChatWindowPanel({
             <p className="text-xs font-medium text-foreground">
               {inChatQuery
                 ? "No messages match your search"
-                : "No messages in this demo thread yet"}
+                : "No messages in this thread yet"}
             </p>
             <p className="mt-1 text-[11px] text-muted-foreground">
               {inChatQuery
                 ? "Try another keyword."
-                : "Send a template or message below to preview the chat flow."}
+                : "Send a Meta-approved template or reply below to start messaging."}
             </p>
           </div>
         ) : (
@@ -451,6 +510,8 @@ export function ChatWindowPanel({
                       <div className="mb-2 flex items-center gap-2.5 rounded-md border border-border bg-background/80 px-2.5 py-2 text-xs">
                         {msg.attachment.type === "image" ? (
                           <ImageIcon className="h-4 w-4 shrink-0 text-primary" />
+                        ) : msg.attachment.type === "video" ? (
+                          <Video className="h-4 w-4 shrink-0 text-primary" />
                         ) : msg.attachment.type === "audio" ? (
                           <Mic className="h-4 w-4 shrink-0 text-primary" />
                         ) : (
@@ -461,13 +522,36 @@ export function ChatWindowPanel({
                             {msg.attachment.fileName}
                           </p>
                           <p className="text-[10.5px] text-tertiary">
-                            {msg.attachment.fileSize} · Demo attachment
+                            {msg.attachment.fileSize} · {msg.attachment.type.toUpperCase()}
                           </p>
                         </div>
                       </div>
                     ) : null}
 
                     {msg.text ? <p className="whitespace-pre-wrap">{msg.text}</p> : null}
+
+                    {isOutbound && msg.status === "failed" ? (
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger/30 bg-danger-soft/50 px-2.5 py-1.5 text-[11px] text-danger">
+                        <span className="min-w-0 flex-1">
+                          {msg.errorMessage || "Delivery failed via Meta Cloud API."}
+                        </span>
+                        {onRetryMessage ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={retryingMessageId === msg.id}
+                            onClick={() => onRetryMessage(msg.id)}
+                            className="h-6 gap-1 border-danger/40 bg-card px-2 text-[10.5px] text-danger hover:bg-danger/10"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>
+                              {retryingMessageId === msg.id ? "Retrying..." : "Retry"}
+                            </span>
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : null}
 
                     <div className="mt-1 flex items-center justify-end gap-1 text-[10px] text-tertiary tabular-nums">
                       <span>{msg.timestamp}</span>
@@ -482,10 +566,20 @@ export function ChatWindowPanel({
                             aria-label="Delivered"
                             className="h-3 w-3 text-tertiary"
                           />
-                        ) : (
+                        ) : msg.status === "sent" ? (
                           <Check
-                            aria-label="Sent"
+                            aria-label="Sent to Meta API"
                             className="h-3 w-3 text-tertiary"
+                          />
+                        ) : msg.status === "failed" ? (
+                          <AlertCircle
+                            aria-label="Failed"
+                            className="h-3 w-3 text-danger"
+                          />
+                        ) : (
+                          <Clock
+                            aria-label={msg.status === "processing" ? "Processing" : "Queued"}
+                            className="h-3 w-3 text-warning"
                           />
                         )
                       ) : null}
@@ -574,11 +668,11 @@ export function ChatWindowPanel({
                   handleSend();
                 }
               }}
-              disabled={windowExpired}
+              disabled={windowExpired || isSending}
               placeholder={
                 windowExpired
                   ? "24-hour customer service window closed. Select an approved template below."
-                  : "Type a WhatsApp demo reply... (Enter to send)"
+                  : "Type a WhatsApp reply... (Enter to send)"
               }
               rows={2}
               className="min-h-[60px] resize-none text-[13px]"
@@ -634,27 +728,34 @@ export function ChatWindowPanel({
                       <Paperclip className="h-4 w-4" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="start" className="w-44">
+                  <DropdownMenuContent align="start" className="w-48">
                     <DropdownMenuItem
-                      onClick={() => attachDemoFile("image")}
+                      onClick={() => openMediaModal("image")}
                       className="text-xs"
                     >
                       <ImageIcon className="h-3.5 w-3.5 text-muted-foreground" />
-                      <span>Image attachment</span>
+                      <span>Image (HTTPS URL)</span>
                     </DropdownMenuItem>
                     <DropdownMenuItem
-                      onClick={() => attachDemoFile("document")}
+                      onClick={() => openMediaModal("video")}
+                      className="text-xs"
+                    >
+                      <Video className="h-3.5 w-3.5 text-muted-foreground" />
+                      <span>Video (HTTPS URL)</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => openMediaModal("document")}
                       className="text-xs"
                     >
                       <FileText className="h-3.5 w-3.5 text-muted-foreground" />
-                      <span>Document (PDF)</span>
+                      <span>Document (PDF / URL)</span>
                     </DropdownMenuItem>
                     <DropdownMenuItem
-                      onClick={() => attachDemoFile("audio")}
+                      onClick={() => openMediaModal("audio")}
                       className="text-xs"
                     >
                       <Mic className="h-3.5 w-3.5 text-muted-foreground" />
-                      <span>Audio clip</span>
+                      <span>Audio clip (HTTPS URL)</span>
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -673,16 +774,80 @@ export function ChatWindowPanel({
               <Button
                 size="sm"
                 onClick={handleSend}
-                disabled={windowExpired}
+                disabled={windowExpired || isSending}
                 className="h-8 gap-1.5 px-3 text-xs"
               >
                 <Send className="h-3.5 w-3.5" />
-                <span>Send (Demo)</span>
+                <span>{isSending ? "Sending..." : "Send"}</span>
               </Button>
             </div>
           </div>
         )}
       </div>
+
+      {/* Media attachment dialog */}
+      <Dialog open={mediaDialogOpen} onOpenChange={setMediaDialogOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Attach WhatsApp Media</DialogTitle>
+            <DialogDescription>
+              Provide a publicly accessible HTTPS URL for Meta Cloud API media delivery.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleAttachMedia} className="space-y-3">
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-foreground">
+                Media HTTPS URL
+              </label>
+              <Input
+                type="url"
+                required
+                value={mediaUrlInput}
+                onChange={(e) => setMediaUrlInput(e.target.value)}
+                placeholder="https://cdn.example.com/catalog.pdf"
+                className="h-8 text-xs"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-foreground">
+                Display File Name
+              </label>
+              <Input
+                required
+                value={mediaFileNameInput}
+                onChange={(e) => setMediaFileNameInput(e.target.value)}
+                className="h-8 text-xs"
+              />
+            </div>
+            {mediaType !== "audio" ? (
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-foreground">
+                  Caption (optional)
+                </label>
+                <Input
+                  value={mediaCaptionInput}
+                  onChange={(e) => setMediaCaptionInput(e.target.value)}
+                  placeholder="Optional caption shown below media"
+                  className="h-8 text-xs"
+                />
+              </div>
+            ) : null}
+            <div className="flex justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setMediaDialogOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" size="sm">
+                Attach Media
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {/* Template selector dialog */}
       <Dialog open={templateDialogOpen} onOpenChange={setTemplateDialogOpen}>
@@ -690,40 +855,57 @@ export function ChatWindowPanel({
           <DialogHeader>
             <DialogTitle>Select Approved WhatsApp Template</DialogTitle>
             <DialogDescription>
-              Approved Meta templates can initiate conversations outside the
-              24-hour customer service window (simulated in Demo Mode).
+              Meta-approved templates are required to initiate or resume conversations
+              outside the 24-hour customer service window.
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-80 space-y-2.5 overflow-y-auto pr-1">
-            {WHATSAPP_TEMPLATES.map((tpl) => (
-              <div
-                key={tpl.id}
-                className="rounded-lg border border-border bg-background p-3 space-y-2"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs font-semibold text-foreground">
-                    {tpl.name}
-                  </span>
-                  <StatusBadge label={tpl.category} tone="info" withDot={false} />
-                </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  {renderTemplateBody(
-                    tpl,
-                    { "1": contact.name, "2": "ConnectFlow", "3": "Dec 5" },
-                    contact
-                  )}
-                </p>
-                <div className="flex justify-end">
-                  <Button
-                    size="sm"
-                    onClick={() => handleSendTemplate(tpl)}
-                    className="h-7 px-2.5 text-xs"
+            {templates.length === 0 ? (
+              <p className="py-6 text-center text-xs text-muted-foreground">
+                No templates found in this workspace. Create or sync templates first.
+              </p>
+            ) : (
+              templates.map((tpl) => {
+                const isApproved = tpl.status === "Approved";
+                return (
+                  <div
+                    key={tpl.id}
+                    className="rounded-lg border border-border bg-background p-3 space-y-2"
                   >
-                    Send Template (Demo)
-                  </Button>
-                </div>
-              </div>
-            ))}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs font-semibold text-foreground">
+                        {tpl.name}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <StatusBadge
+                          label={tpl.status}
+                          tone={isApproved ? "success" : "warning"}
+                          withDot={false}
+                        />
+                        <StatusBadge label={tpl.category} tone="info" withDot={false} />
+                      </div>
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {renderTemplateBody(
+                        tpl,
+                        { "1": contact.name, "2": "ConnectFlow", "3": "Dec 5" },
+                        contact
+                      )}
+                    </p>
+                    <div className="flex justify-end">
+                      <Button
+                        size="sm"
+                        disabled={!isApproved || isSending}
+                        onClick={() => handleSendTemplate(tpl)}
+                        className="h-7 px-2.5 text-xs"
+                      >
+                        {isApproved ? "Send Template" : "Requires Meta Approval"}
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         </DialogContent>
       </Dialog>

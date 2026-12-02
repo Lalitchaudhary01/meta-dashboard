@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Mail, ShieldCheck, UserPlus } from "lucide-react";
 import { useForm, useWatch } from "react-hook-form";
@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { PERMISSION_CATEGORIES } from "@/config/permissions";
+import type { ActionResult } from "@/types/api";
 import { inviteMemberSchema, type InviteMemberValues } from "../schemas/team.schema";
 import type { TeamMember, WorkspaceRole } from "@/types/admin";
 
@@ -23,7 +24,7 @@ interface InviteMemberModalProps {
   onInvite: (
     values: InviteMemberValues,
     roleName: string
-  ) => TeamMember | void;
+  ) => Promise<ActionResult<{ id: string; inviteUrl?: string }>>;
 }
 
 const DEPARTMENTS: readonly TeamMember["department"][] = [
@@ -46,10 +47,11 @@ function InviteMemberForm({
   onInvite: (
     values: InviteMemberValues,
     roleName: string
-  ) => TeamMember | void;
+  ) => Promise<ActionResult<{ id: string; inviteUrl?: string }>>;
 }) {
+  const [serverError, setServerError] = useState<string | null>(null);
   const defaultRoleId =
-    roles.find((r) => r.id === "role-agent")?.id ?? roles[0]?.id ?? "";
+    roles.find((r) => r.name.toUpperCase() === "AGENT")?.id ?? roles[0]?.id ?? "";
 
   const {
     register,
@@ -86,7 +88,8 @@ function InviteMemberForm({
     })).filter((c) => c.count > 0);
   }, [selectedRole]);
 
-  const onSubmit = (values: InviteMemberValues) => {
+  const onSubmit = async (values: InviteMemberValues) => {
+    setServerError(null);
     const normalizedEmail = values.email.trim().toLowerCase();
     if (existingEmails.some((e) => e.toLowerCase() === normalizedEmail)) {
       setError("email", {
@@ -97,13 +100,22 @@ function InviteMemberForm({
     }
 
     const roleName =
-      roles.find((r) => r.id === values.roleId)?.name ?? "Agent";
-    onInvite(values, roleName);
+      roles.find((r) => r.id === values.roleId)?.name ?? "AGENT";
+    const result = await onInvite(values, roleName);
+    if (!result.success) {
+      setServerError(result.error ?? "Failed to send invitation.");
+      return;
+    }
     onClose();
   };
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+      {serverError ? (
+        <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+          {serverError}
+        </div>
+      ) : null}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <div className="space-y-1.5">
           <label
@@ -238,7 +250,7 @@ function InviteMemberForm({
         </Button>
         <Button type="submit" disabled={isSubmitting}>
           <UserPlus className="mr-1.5 h-3.5 w-3.5" />
-          Send Invitation
+          {isSubmitting ? "Sending..." : "Send Invitation"}
         </Button>
       </div>
     </form>
@@ -257,7 +269,7 @@ export function InviteMemberModal({
       open={open}
       onOpenChange={onOpenChange}
       title="Invite Team Member"
-      description="Send a workspace invitation with role-based permissions. Demo invitations are simulated locally."
+      description="Send a workspace invitation with role-based permissions. Invitees receive a secure expiring link to join this organization."
       maxWidthClass="max-w-xl"
     >
       {open ? (

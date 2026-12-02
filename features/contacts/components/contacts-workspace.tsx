@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
   Columns3,
@@ -8,6 +8,7 @@ import {
   Edit3,
   Eye,
   FolderPlus,
+  Loader2,
   MessageSquare,
   Plus,
   ShieldCheck,
@@ -46,17 +47,30 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { crmActions, useCrmState } from "@/lib/crm-store";
 import { useToast } from "@/providers/toast-provider";
 import { triggerCsvDownload } from "@/lib/utils";
+import { addContactsToGroupAction } from "@/features/contact-groups/actions/add-contacts-to-group.action";
+import { bulkDeleteContactsAction } from "../actions/bulk-delete-contacts.action";
+import { createContactAction } from "../actions/create-contact.action";
+import { deleteContactAction } from "../actions/delete-contact.action";
+import { exportContactsAction } from "../actions/export-contacts.action";
+import { getContactByIdAction } from "../actions/get-contact-by-id.action";
+import { importContactsAction } from "../actions/import-contacts.action";
 import {
-  buildContactsCsv,
+  addContactNoteAction,
+  bulkAssignTagAction,
+  updateContactAction,
+} from "../actions/update-contact.action";
+import { useContactsQuery } from "../hooks/use-contacts-query";
+import {
   filterAndSortContacts,
   formatFullPhone,
   OPT_IN_LABEL,
-  type ContactSortKey,
 } from "../services/contact.client.service";
-import type { Contact, OptInStatus } from "@/types/crm";
+import type { ContactSortField, PaginatedContactsResult } from "../types/contact.types";
+import type { Contact, LeadStatus, OptInStatus } from "@/types/crm";
 
 const PAGE_SIZE = 8;
 
@@ -66,10 +80,12 @@ export function ContactsWorkspace() {
   const { toast } = useToast();
 
   const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [optInFilter, setOptInFilter] = useState<"all" | OptInStatus>("all");
+  const [leadStatusFilter, setLeadStatusFilter] = useState<"all" | LeadStatus>("all");
   const [groupFilter, setGroupFilter] = useState("all");
   const [tagFilter, setTagFilter] = useState("all");
-  const [sortKey, setSortKey] = useState<ContactSortKey>("createdAt");
+  const [sortKey, setSortKey] = useState<ContactSortField>("createdAt");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [page, setPage] = useState(1);
 
@@ -80,12 +96,53 @@ export function ContactsWorkspace() {
   const [editingContact, setEditingContact] = useState<Contact | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [activeContactId, setActiveContactId] = useState<string | null>(null);
+  const [detailedContact, setDetailedContact] = useState<Contact | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Contact[] | null>(null);
 
   const [bulkTagOpen, setBulkTagOpen] = useState(false);
   const [bulkTagValue, setBulkTagValue] = useState("");
   const [bulkGroupOpen, setBulkGroupOpen] = useState(false);
   const [bulkGroupId, setBulkGroupId] = useState("");
+  const [mutating, setMutating] = useState(false);
+
+  const initialBootstrapPage = useMemo<PaginatedContactsResult>(() => {
+    const initialSorted = filterAndSortContacts(
+      contacts,
+      { search: "", optInFilter: "all", groupFilter: "all", tagFilter: "all" },
+      "createdAt",
+      "desc"
+    );
+    return {
+      items: initialSorted.slice(0, PAGE_SIZE),
+      total: contacts.length,
+      page: 1,
+      pageSize: PAGE_SIZE,
+      totalPages: Math.max(1, Math.ceil(contacts.length / PAGE_SIZE)),
+      stats: {
+        total: contacts.length,
+        active: contacts.filter((c) => c.leadStatus !== "inactive").length,
+        optedIn: contacts.filter((c) => c.optInStatus === "opted_in").length,
+        recentNew: contacts.filter((c) => c.createdAt >= "2026-11-15").length,
+      },
+    };
+  }, [contacts]);
+
+  const {
+    data: pagedResult,
+    loading: queryLoading,
+    error: queryError,
+    refetch,
+  } = useContactsQuery(initialBootstrapPage, {
+    page,
+    pageSize: PAGE_SIZE,
+    search: debouncedSearch,
+    groupId: groupFilter,
+    tag: tagFilter,
+    optInStatus: optInFilter,
+    leadStatus: leadStatusFilter,
+    sortBy: sortKey,
+    sortDir,
+  });
 
   const groupsMap = useMemo(
     () => new Map(groups.map((g) => [g.id, g])),
@@ -95,46 +152,49 @@ export function ContactsWorkspace() {
   const allTags = useMemo(() => {
     const set = new Set<string>();
     contacts.forEach((c) => c.tags.forEach((t) => set.add(t)));
+    pagedResult.items.forEach((c) => c.tags.forEach((t) => set.add(t)));
     return Array.from(set).sort();
-  }, [contacts]);
+  }, [contacts, pagedResult.items]);
 
-  const filteredContacts = useMemo(
-    () =>
-      filterAndSortContacts(
-        contacts,
-        { search, optInFilter, groupFilter, tagFilter },
-        sortKey,
-        sortDir
-      ),
-    [contacts, search, optInFilter, groupFilter, tagFilter, sortKey, sortDir]
-  );
+  const activeContact = useMemo(() => {
+    if (!activeContactId) return null;
+    if (detailedContact && detailedContact.id === activeContactId) {
+      return detailedContact;
+    }
+    return (
+      pagedResult.items.find((c) => c.id === activeContactId) ??
+      contacts.find((c) => c.id === activeContactId) ??
+      null
+    );
+  }, [activeContactId, detailedContact, pagedResult.items, contacts]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredContacts.length / PAGE_SIZE));
-  const safePage = Math.min(page, totalPages);
-  const pagedContacts = filteredContacts.slice(
-    (safePage - 1) * PAGE_SIZE,
-    safePage * PAGE_SIZE
-  );
-
-  const activeContact = useMemo(
-    () => contacts.find((c) => c.id === activeContactId) ?? null,
-    [contacts, activeContactId]
-  );
-
-  const kpis = useMemo(() => {
-    const active = contacts.filter((c) => c.leadStatus !== "inactive").length;
-    const recentNew = contacts.filter((c) => c.createdAt >= "2026-11-15").length;
-    const optedIn = contacts.filter((c) => c.optInStatus === "opted_in").length;
-    return {
-      total: contacts.length,
-      active,
-      recentNew,
-      optedIn,
+  useEffect(() => {
+    if (!activeContactId) return;
+    let cancelled = false;
+    void getContactByIdAction({ id: activeContactId }).then((res) => {
+      if (!cancelled && res.success && res.data) {
+        setDetailedContact(res.data);
+      }
+    });
+    return () => {
+      cancelled = true;
     };
-  }, [contacts]);
+  }, [activeContactId]);
+
+  const pagedContacts = pagedResult.items;
+  const kpis = pagedResult.stats;
 
   function handleSort(columnId: string) {
-    const key = columnId as ContactSortKey;
+    const validCols: Record<string, ContactSortField> = {
+      name: "name",
+      createdAt: "createdAt",
+      lastInteractionAt: "lastInteractionAt",
+      optInStatus: "optInStatus",
+      leadStatus: "leadStatus",
+    };
+    const key = validCols[columnId];
+    if (!key) return;
+    setPage(1);
     if (sortKey === key) {
       setSortDir((d) => (d === "asc" ? "desc" : "asc"));
     } else {
@@ -149,14 +209,47 @@ export function ContactsWorkspace() {
     );
   }
 
-  function handleExport(target: readonly Contact[]) {
-    triggerCsvDownload("connectflow-contacts.csv", buildContactsCsv(target));
-    toast({
-      title: `Exported ${target.length} contact(s)`,
-      description: "Saved as connectflow-contacts.csv.",
-      tone: "success",
-    });
+  async function handleExport(contactIds?: string[]) {
+    if (mutating) return;
+    setMutating(true);
+    try {
+      const res = await exportContactsAction({
+        ...(contactIds?.length ? { contactIds } : {}),
+        search: debouncedSearch || undefined,
+        groupId: groupFilter !== "all" ? groupFilter : undefined,
+        tag: tagFilter !== "all" ? tagFilter : undefined,
+        optInStatus: optInFilter !== "all" ? optInFilter : undefined,
+        leadStatus: leadStatusFilter !== "all" ? leadStatusFilter : undefined,
+      });
+      if (!res.success || !res.data) {
+        toast({
+          title: "Export failed",
+          description: res.error ?? "Permission denied or export error.",
+          tone: "danger",
+        });
+        return;
+      }
+      triggerCsvDownload(res.data.fileName, res.data.csvContent);
+      toast({
+        title: `Exported ${res.data.count} contact(s)`,
+        description: `Saved as ${res.data.fileName}.`,
+        tone: "success",
+      });
+    } finally {
+      setMutating(false);
+    }
   }
+
+  const refreshAll = async () => {
+    await refetch();
+    if (activeContactId) {
+      const detail = await getContactByIdAction({ id: activeContactId });
+      if (detail.success && detail.data) {
+        setDetailedContact(detail.data);
+      }
+    }
+    router.refresh();
+  };
 
   const columns: DataTableColumn<Contact>[] = [
     {
@@ -198,7 +291,6 @@ export function ContactsWorkspace() {
     {
       id: "company",
       header: "Company",
-      sortable: true,
       visible: !hiddenColumns.includes("company"),
       render: (c) => (
         <span className="whitespace-nowrap text-foreground">
@@ -243,6 +335,7 @@ export function ContactsWorkspace() {
     {
       id: "optInStatus",
       header: "WhatsApp Opt-in",
+      sortable: true,
       visible: !hiddenColumns.includes("optInStatus"),
       render: (c) => (
         <StatusBadge
@@ -365,7 +458,8 @@ export function ContactsWorkspace() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => handleExport(filteredContacts)}
+              disabled={mutating}
+              onClick={() => void handleExport()}
               className="h-8 gap-1.5 text-xs"
             >
               <Download className="h-3.5 w-3.5 text-tertiary" />
@@ -416,6 +510,12 @@ export function ContactsWorkspace() {
         />
       </div>
 
+      {queryError ? (
+        <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+          {queryError}
+        </div>
+      ) : null}
+
       {/* Contacts Table */}
       <Card>
         <DataTableToolbar
@@ -443,6 +543,22 @@ export function ContactsWorkspace() {
                   { value: "opted_in", label: "Opted In" },
                   { value: "pending", label: "Pending" },
                   { value: "opted_out", label: "Opted Out" },
+                ]}
+              />
+              <FilterDropdown
+                label="Status"
+                value={leadStatusFilter}
+                onChange={(v) => {
+                  setLeadStatusFilter(v as "all" | LeadStatus);
+                  setPage(1);
+                }}
+                options={[
+                  { value: "all", label: "All" },
+                  { value: "new", label: "New" },
+                  { value: "qualified", label: "Qualified" },
+                  { value: "negotiation", label: "Negotiation" },
+                  { value: "customer", label: "Customer" },
+                  { value: "inactive", label: "Inactive" },
                 ]}
               />
               <FilterDropdown
@@ -474,35 +590,43 @@ export function ContactsWorkspace() {
             </>
           }
           right={
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
-                  <Columns3 className="h-3.5 w-3.5 text-tertiary" />
-                  <span>Columns</span>
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-48">
-                <DropdownMenuLabel className="text-[11px] text-tertiary">
-                  Toggle columns
-                </DropdownMenuLabel>
-                <DropdownMenuSeparator />
-                {toggleableColumns.map((col) => {
-                  const visible = !hiddenColumns.includes(col.id);
-                  return (
-                    <DropdownMenuItem
-                      key={col.id}
-                      onClick={() => toggleColumn(col.id)}
-                      className="justify-between text-xs"
-                    >
-                      <span>{col.label}</span>
-                      <span className="text-[11px] text-primary">
-                        {visible ? "On" : "Off"}
-                      </span>
-                    </DropdownMenuItem>
-                  );
-                })}
-              </DropdownMenuContent>
-            </DropdownMenu>
+            <div className="flex items-center gap-2">
+              {queryLoading ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Syncing
+                </span>
+              ) : null}
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
+                    <Columns3 className="h-3.5 w-3.5 text-tertiary" />
+                    <span>Columns</span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-48">
+                  <DropdownMenuLabel className="text-[11px] text-tertiary">
+                    Toggle columns
+                  </DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  {toggleableColumns.map((col) => {
+                    const visible = !hiddenColumns.includes(col.id);
+                    return (
+                      <DropdownMenuItem
+                        key={col.id}
+                        onClick={() => toggleColumn(col.id)}
+                        className="justify-between text-xs"
+                      >
+                        <span>{col.label}</span>
+                        <span className="text-[11px] text-primary">
+                          {visible ? "On" : "Off"}
+                        </span>
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
           }
           bulkBar={
             selectedIds.length > 0 ? (
@@ -514,6 +638,7 @@ export function ContactsWorkspace() {
                   <Button
                     variant="outline"
                     size="sm"
+                    disabled={mutating}
                     onClick={() => setBulkGroupOpen(true)}
                     className="h-7 gap-1 bg-card text-xs"
                   >
@@ -523,6 +648,7 @@ export function ContactsWorkspace() {
                   <Button
                     variant="outline"
                     size="sm"
+                    disabled={mutating}
                     onClick={() => setBulkTagOpen(true)}
                     className="h-7 gap-1 bg-card text-xs"
                   >
@@ -532,12 +658,8 @@ export function ContactsWorkspace() {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => {
-                      const selected = contacts.filter((c) =>
-                        selectedIds.includes(c.id)
-                      );
-                      handleExport(selected);
-                    }}
+                    disabled={mutating}
+                    onClick={() => void handleExport(selectedIds)}
                     className="h-7 gap-1 bg-card text-xs"
                   >
                     <Download className="h-3 w-3" />
@@ -546,9 +668,10 @@ export function ContactsWorkspace() {
                   <Button
                     variant="destructive"
                     size="sm"
+                    disabled={mutating}
                     onClick={() =>
                       setDeleteTarget(
-                        contacts.filter((c) => selectedIds.includes(c.id))
+                        pagedContacts.filter((c) => selectedIds.includes(c.id))
                       )
                     }
                     className="h-7 gap-1 text-xs"
@@ -599,8 +722,10 @@ export function ContactsWorkspace() {
                   onClick={() => {
                     setSearch("");
                     setOptInFilter("all");
+                    setLeadStatusFilter("all");
                     setGroupFilter("all");
                     setTagFilter("all");
+                    setPage(1);
                   }}
                 >
                   Reset Filters
@@ -611,9 +736,9 @@ export function ContactsWorkspace() {
         />
 
         <Pagination
-          page={safePage}
+          page={pagedResult.page}
           pageSize={PAGE_SIZE}
-          totalItems={filteredContacts.length}
+          totalItems={pagedResult.total}
           onPageChange={setPage}
         />
       </Card>
@@ -625,14 +750,10 @@ export function ContactsWorkspace() {
         editingContact={editingContact}
         existingContacts={contacts}
         groups={groups}
-        onSubmitContact={(values) => {
-          const tags = values.tagsText
-            .split(",")
-            .map((t) => t.trim())
-            .filter(Boolean);
-
+        onSubmitContact={async (values) => {
           if (editingContact) {
-            crmActions.updateContact(editingContact.id, {
+            const res = await updateContactAction({
+              id: editingContact.id,
               name: values.name,
               countryCode: values.countryCode,
               phone: values.phone,
@@ -640,38 +761,32 @@ export function ContactsWorkspace() {
               company: values.company,
               city: values.city,
               country: values.country,
-              tags,
+              tagsText: values.tagsText,
               groupIds: values.groupIds,
               optInStatus: values.optInStatus,
               optInSource: values.optInSource,
             });
-            toast({
-              title: "Contact updated",
-              description: `${values.name} has been saved.`,
-              tone: "success",
-            });
-          } else {
-            crmActions.addContact({
-              name: values.name,
-              countryCode: values.countryCode,
-              phone: values.phone,
-              email: values.email,
-              company: values.company,
-              city: values.city,
-              country: values.country,
-              tags,
-              groupIds: values.groupIds,
-              optInStatus: values.optInStatus,
-              optInSource: values.optInSource,
-              leadStatus: "new",
-              initialNote: values.notes || undefined,
-            });
+            if (res.success) {
+              toast({
+                title: "Contact updated",
+                description: `${values.name} has been saved.`,
+                tone: "success",
+              });
+              await refreshAll();
+            }
+            return res;
+          }
+
+          const res = await createContactAction(values);
+          if (res.success) {
             toast({
               title: "Contact created",
               description: `${values.name} added to directory.`,
               tone: "success",
             });
+            await refreshAll();
           }
+          return res;
         }}
       />
 
@@ -680,13 +795,17 @@ export function ContactsWorkspace() {
         open={importOpen}
         onOpenChange={setImportOpen}
         existingContacts={contacts}
-        onConfirmImport={(batch) => {
-          const count = crmActions.importContactsBatch(batch);
-          toast({
-            title: `Imported ${count} contact(s)`,
-            description: "All imported records were set to Pending Consent.",
-            tone: "success",
-          });
+        onConfirmImport={async (payload) => {
+          const res = await importContactsAction(payload);
+          if (res.success && res.data) {
+            toast({
+              title: `Imported ${res.data.importedRows} contact(s)`,
+              description: `${res.data.skippedRows} skipped, ${res.data.failedRows} failed. New imports start with Pending consent.`,
+              tone: "success",
+            });
+            await refreshAll();
+          }
+          return res;
         }}
       />
 
@@ -695,7 +814,10 @@ export function ContactsWorkspace() {
         contact={activeContact}
         open={Boolean(activeContact)}
         onOpenChange={(open) => {
-          if (!open) setActiveContactId(null);
+          if (!open) {
+            setActiveContactId(null);
+            setDetailedContact(null);
+          }
         }}
         groups={groups}
         conversations={conversations}
@@ -705,24 +827,64 @@ export function ContactsWorkspace() {
           setFormOpen(true);
         }}
         onDeleteRequest={(c) => setDeleteTarget([c])}
-        onAddTag={(cid, tag) => {
-          crmActions.bulkAssignTag([cid], tag);
+        onAddTag={async (cid, tag) => {
+          const res = await bulkAssignTagAction({ contactIds: [cid], tagName: tag });
+          if (!res.success) {
+            toast({
+              title: "Could not add tag",
+              description: res.error ?? "Permission denied.",
+              tone: "danger",
+            });
+            return;
+          }
           toast({ title: `Tag "${tag}" added`, tone: "success" });
+          await refreshAll();
         }}
-        onRemoveTag={(cid, tag) => {
-          const target = contacts.find((c) => c.id === cid);
+        onRemoveTag={async (cid, tag) => {
+          const target = activeContact?.id === cid ? activeContact : contacts.find((c) => c.id === cid);
           if (!target) return;
-          crmActions.updateContact(cid, {
+          const res = await updateContactAction({
+            id: cid,
             tags: target.tags.filter((t) => t !== tag),
           });
+          if (!res.success) {
+            toast({
+              title: "Could not remove tag",
+              description: res.error ?? "Permission denied.",
+              tone: "danger",
+            });
+            return;
+          }
+          await refreshAll();
         }}
-        onAddToGroup={(cid, gid) => {
-          crmActions.bulkAddToGroup([cid], gid);
+        onAddToGroup={async (cid, gid) => {
+          const res = await addContactsToGroupAction({
+            groupId: gid,
+            contactIds: [cid],
+          });
+          if (!res.success) {
+            toast({
+              title: "Could not add to group",
+              description: res.error ?? "Permission denied.",
+              tone: "danger",
+            });
+            return;
+          }
           toast({ title: "Added to group", tone: "success" });
+          await refreshAll();
         }}
-        onAddNote={(cid, content) => {
-          crmActions.addContactNote(cid, content);
+        onAddNote={async (cid, content) => {
+          const res = await addContactNoteAction({ contactId: cid, content });
+          if (!res.success) {
+            toast({
+              title: "Could not save note",
+              description: res.error ?? "Permission denied.",
+              tone: "danger",
+            });
+            return;
+          }
           toast({ title: "Note saved", tone: "success" });
+          await refreshAll();
         }}
       />
 
@@ -737,21 +899,38 @@ export function ContactsWorkspace() {
             ? `Delete ${deleteTarget.length} contacts?`
             : `Delete ${deleteTarget?.[0]?.name ?? "contact"}?`
         }
-        description="This removes the selected contact(s) from your demo directory and static groups."
-        confirmLabel="Delete"
+        description="This soft-deletes the selected contact(s) from your organization directory and removes static group memberships."
+        confirmLabel={mutating ? "Deleting..." : "Delete"}
         destructive
-        onConfirm={() => {
-          if (!deleteTarget) return;
-          const ids = deleteTarget.map((c) => c.id);
-          crmActions.deleteContacts(ids);
-          setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
-          if (activeContactId && ids.includes(activeContactId)) {
-            setActiveContactId(null);
+        onConfirm={async () => {
+          if (!deleteTarget || mutating) return;
+          setMutating(true);
+          try {
+            const ids = deleteTarget.map((c) => c.id);
+            const res =
+              ids.length === 1
+                ? await deleteContactAction({ id: ids[0] })
+                : await bulkDeleteContactsAction({ contactIds: ids });
+            if (!res.success) {
+              toast({
+                title: "Delete failed",
+                description: res.error ?? "Permission denied.",
+                tone: "danger",
+              });
+              return;
+            }
+            setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
+            if (activeContactId && ids.includes(activeContactId)) {
+              setActiveContactId(null);
+            }
+            toast({
+              title: `Deleted ${res.data?.count ?? ids.length} contact(s)`,
+              tone: "success",
+            });
+            await refreshAll();
+          } finally {
+            setMutating(false);
           }
-          toast({
-            title: `Deleted ${ids.length} contact(s)`,
-            tone: "info",
-          });
         }}
       />
 
@@ -764,16 +943,33 @@ export function ContactsWorkspace() {
         maxWidthClass="max-w-sm"
       >
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
-            if (!bulkTagValue.trim()) return;
-            crmActions.bulkAssignTag(selectedIds, bulkTagValue.trim());
-            toast({
-              title: `Assigned "${bulkTagValue.trim()}" to ${selectedIds.length} contact(s)`,
-              tone: "success",
-            });
-            setBulkTagValue("");
-            setBulkTagOpen(false);
+            if (!bulkTagValue.trim() || mutating) return;
+            setMutating(true);
+            try {
+              const res = await bulkAssignTagAction({
+                contactIds: selectedIds,
+                tagName: bulkTagValue.trim(),
+              });
+              if (!res.success) {
+                toast({
+                  title: "Failed to assign tag",
+                  description: res.error ?? "Permission denied.",
+                  tone: "danger",
+                });
+                return;
+              }
+              toast({
+                title: `Assigned "${bulkTagValue.trim()}" to ${res.data?.assignedCount ?? selectedIds.length} contact(s)`,
+                tone: "success",
+              });
+              setBulkTagValue("");
+              setBulkTagOpen(false);
+              await refreshAll();
+            } finally {
+              setMutating(false);
+            }
           }}
           className="space-y-4"
         >
@@ -788,12 +984,17 @@ export function ContactsWorkspace() {
               type="button"
               variant="outline"
               size="sm"
+              disabled={mutating}
               onClick={() => setBulkTagOpen(false)}
             >
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={!bulkTagValue.trim()}>
-              Apply Tag
+            <Button
+              type="submit"
+              size="sm"
+              disabled={!bulkTagValue.trim() || mutating}
+            >
+              {mutating ? "Applying..." : "Apply Tag"}
             </Button>
           </div>
         </form>
@@ -826,6 +1027,7 @@ export function ContactsWorkspace() {
               type="button"
               variant="outline"
               size="sm"
+              disabled={mutating}
               onClick={() => setBulkGroupOpen(false)}
             >
               Cancel
@@ -833,19 +1035,36 @@ export function ContactsWorkspace() {
             <Button
               type="button"
               size="sm"
-              disabled={!bulkGroupId}
-              onClick={() => {
-                if (!bulkGroupId) return;
-                crmActions.bulkAddToGroup(selectedIds, bulkGroupId);
-                toast({
-                  title: `Added ${selectedIds.length} contact(s) to group`,
-                  tone: "success",
-                });
-                setBulkGroupId("");
-                setBulkGroupOpen(false);
+              disabled={!bulkGroupId || mutating}
+              onClick={async () => {
+                if (!bulkGroupId || mutating) return;
+                setMutating(true);
+                try {
+                  const res = await addContactsToGroupAction({
+                    groupId: bulkGroupId,
+                    contactIds: selectedIds,
+                  });
+                  if (!res.success) {
+                    toast({
+                      title: "Could not assign group",
+                      description: res.error ?? "Permission denied.",
+                      tone: "danger",
+                    });
+                    return;
+                  }
+                  toast({
+                    title: `Added ${res.data?.added ?? selectedIds.length} contact(s) to group`,
+                    tone: "success",
+                  });
+                  setBulkGroupId("");
+                  setBulkGroupOpen(false);
+                  await refreshAll();
+                } finally {
+                  setMutating(false);
+                }
               }}
             >
-              Add to Group
+              {mutating ? "Adding..." : "Add to Group"}
             </Button>
           </div>
         </div>
@@ -853,4 +1072,3 @@ export function ContactsWorkspace() {
     </div>
   );
 }
-

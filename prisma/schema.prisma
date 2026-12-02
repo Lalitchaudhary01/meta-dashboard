@@ -139,6 +139,7 @@ enum MessageType {
 
 enum MessageStatus {
   QUEUED
+  PROCESSING
   SENT
   DELIVERED
   READ
@@ -186,7 +187,9 @@ enum CampaignStatus {
   DRAFT
   SCHEDULED
   QUEUED
+  PROCESSING
   RUNNING
+  PAUSED
   COMPLETED
   PARTIALLY_FAILED
   FAILED
@@ -200,11 +203,14 @@ enum CampaignAudienceType {
 }
 
 enum CampaignRecipientStatus {
+  PENDING
   QUEUED
+  PROCESSING
   SENT
   DELIVERED
   READ
   FAILED
+  SKIPPED
 }
 
 enum ScheduledMessageType {
@@ -1108,13 +1114,17 @@ model Campaign {
   category          CampaignCategory     @default(UTILITY)
   templateId        String?              @db.Uuid
   status            CampaignStatus       @default(DRAFT)
-  audienceType      CampaignAudienceType @default(GROUPS)
-  audienceSummary   String?
-  selectedGroupIds  String[]             @default([])
-  timezone          String               @default("America/Los_Angeles")
-  scheduledAt       DateTime?
-  startedAt         DateTime?
-  completedAt       DateTime?
+  audienceType       CampaignAudienceType @default(GROUPS)
+  audienceSummary    String?
+  selectedContactIds String[]             @default([])
+  selectedGroupIds   String[]             @default([])
+  audienceFilters    Json                 @default("{}")
+  timezone           String               @default("America/Los_Angeles")
+  scheduledAt        DateTime?
+  startedAt          DateTime?
+  pausedAt           DateTime?
+  cancelledAt        DateTime?
+  completedAt        DateTime?
   createdById       String?              @db.Uuid
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
@@ -1132,24 +1142,31 @@ model Campaign {
 }
 
 model CampaignRecipient {
-  id            String                  @id @default(uuid()) @db.Uuid
-  campaignId    String                  @db.Uuid
-  contactId     String                  @db.Uuid
-  phoneNumber   String
-  status        CampaignRecipientStatus @default(QUEUED)
-  metaMessageId String?
-  sentAt        DateTime?
-  deliveredAt   DateTime?
-  readAt        DateTime?
-  failedAt      DateTime?
-  errorCode     String?
-  errorMessage  String?
+  id                  String                  @id @default(uuid()) @db.Uuid
+  campaignId          String                  @db.Uuid
+  contactId           String                  @db.Uuid
+  phoneNumber         String
+  templateVariables   Json                    @default("[]")
+  status              CampaignRecipientStatus @default(PENDING)
+  attemptCount        Int                     @default(0)
+  metaMessageId       String?
+  processingStartedAt DateTime?
+  sentAt              DateTime?
+  deliveredAt         DateTime?
+  readAt              DateTime?
+  failedAt            DateTime?
+  skippedAt           DateTime?
+  errorCode           String?
+  errorMessage        String?
+  createdAt           DateTime                @default(now())
+  updatedAt           DateTime                @default(now()) @updatedAt
 
   campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
   contact  Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
 
   @@unique([campaignId, contactId])
   @@index([campaignId, status])
+  @@index([metaMessageId])
 }
 
 model CampaignEvent {
@@ -1165,10 +1182,11 @@ model CampaignEvent {
 }
 
 model CampaignVariableMapping {
-  id          String @id @default(uuid()) @db.Uuid
-  campaignId  String @db.Uuid
-  variableKey String
-  sourceField String
+  id           String  @id @default(uuid()) @db.Uuid
+  campaignId   String  @db.Uuid
+  variableKey  String
+  sourceField  String
+  defaultValue String?
 
   campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
@@ -1363,6 +1381,7 @@ model CampaignAnalytics {
   deliveredCount Int      @default(0)
   readCount      Int      @default(0)
   failedCount    Int      @default(0)
+  skippedCount   Int      @default(0)
   updatedAt      DateTime @updatedAt
 
   campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)

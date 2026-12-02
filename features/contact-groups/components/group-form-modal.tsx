@@ -11,11 +11,19 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { GROUP_COLOR_OPTIONS } from "@/config/crm-demo-data";
+import type { ActionResult } from "@/types/api";
 import { groupFormSchema, type GroupFormValues } from "../schemas/group.schema";
 import { formatFullPhone } from "@/features/contacts";
 import { cn } from "@/lib/utils";
 import type { Contact, ContactGroup, SegmentDefinition } from "@/types/crm";
+
+const GROUP_COLOR_OPTIONS = [
+  { label: "Emerald", value: "#16A36A" },
+  { label: "Blue", value: "#2563EB" },
+  { label: "Amber", value: "#D97706" },
+  { label: "Violet", value: "#7C3AED" },
+  { label: "Rose", value: "#E11D48" },
+] as const;
 
 interface GroupFormModalProps {
   open: boolean;
@@ -30,7 +38,7 @@ interface GroupFormModalProps {
     memberIds: string[];
     segment?: SegmentDefinition;
     tags: string[];
-  }) => void;
+  }) => Promise<ActionResult<{ id: string }>>;
 }
 
 const DEFAULT_SEGMENT: SegmentDefinition = {
@@ -85,6 +93,7 @@ function GroupFormContent({
   onSaveGroup: GroupFormModalProps["onSaveGroup"];
 }) {
   const [contactSearch, setContactSearch] = useState("");
+  const [serverError, setServerError] = useState<string | null>(null);
   const [segment, setSegment] = useState<SegmentDefinition>(
     editingGroup?.segment ?? DEFAULT_SEGMENT
   );
@@ -94,7 +103,7 @@ function GroupFormContent({
     control,
     handleSubmit,
     setValue,
-    formState: { errors },
+    formState: { errors, isSubmitting },
   } = useForm<GroupFormValues>({
     resolver: zodResolver(groupFormSchema),
     defaultValues: editingGroup
@@ -137,13 +146,14 @@ function GroupFormContent({
     setValue("memberIds", next);
   }
 
-  function onValidSubmit(values: GroupFormValues) {
+  async function onValidSubmit(values: GroupFormValues) {
+    setServerError(null);
     const tags = values.tagsText
       .split(",")
       .map((t) => t.trim())
       .filter(Boolean);
 
-    onSaveGroup({
+    const res = await onSaveGroup({
       name: values.name,
       description: values.description,
       color: values.color,
@@ -152,11 +162,20 @@ function GroupFormContent({
       segment: values.type === "dynamic" ? segment : undefined,
       tags,
     });
+    if (!res.success) {
+      setServerError(res.error ?? "Failed to save contact group.");
+      return;
+    }
     onClose();
   }
 
   return (
     <form onSubmit={handleSubmit(onValidSubmit)} className="space-y-4">
+      {serverError ? (
+        <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+          {serverError}
+        </div>
+      ) : null}
       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
         <div className="space-y-1">
           <label htmlFor="group-name" className="text-xs font-medium text-foreground">
@@ -281,15 +300,23 @@ function GroupFormContent({
       )}
 
       <div className="flex justify-end gap-2 border-t border-border pt-4">
-        <Button type="button" variant="outline" size="sm" onClick={onClose}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={isSubmitting}
+          onClick={onClose}
+        >
           Cancel
         </Button>
-        <Button type="submit" size="sm">
-          {editingGroup
-            ? "Save Group"
-            : groupType === "dynamic"
-              ? "Save Segment"
-              : "Create Group"}
+        <Button type="submit" size="sm" disabled={isSubmitting}>
+          {isSubmitting
+            ? "Saving..."
+            : editingGroup
+              ? "Save Group"
+              : groupType === "dynamic"
+                ? "Save Segment"
+                : "Create Group"}
         </Button>
       </div>
     </form>

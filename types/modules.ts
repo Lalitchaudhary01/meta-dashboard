@@ -27,6 +27,9 @@ export interface TemplateButton {
 export interface ManagedTemplate extends WhatsAppTemplate {
   headerType: TemplateHeaderType;
   status: TemplateStatus;
+  metaTemplateId?: string | null;
+  whatsappAccountId?: string | null;
+  rejectionReason?: string | null;
   createdAt: string;
   updatedAt: string;
   approvalNote: string;

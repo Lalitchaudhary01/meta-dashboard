@@ -29,7 +29,7 @@ import { TagBadge } from "@/components/shared/tag-badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { crmActions, useCrmState } from "@/lib/crm-store";
+import { useCrmState } from "@/lib/crm-store";
 import { useToast } from "@/providers/toast-provider";
 import { triggerCsvDownload } from "@/lib/utils";
 import {
@@ -37,6 +37,10 @@ import {
   formatFullPhone,
   OPT_IN_LABEL,
 } from "@/features/contacts";
+import { addContactsToGroupAction } from "../actions/add-contacts-to-group.action";
+import { deleteContactGroupAction } from "../actions/delete-group.action";
+import { removeContactsFromGroupAction } from "../actions/remove-contacts-from-group.action";
+import { updateContactGroupAction } from "../actions/update-group.action";
 import { resolveGroupMembers } from "../services/group.client.service";
 import type { Contact, SegmentDefinition } from "@/types/crm";
 
@@ -58,9 +62,11 @@ export function GroupDetailWorkspace({ groupId }: GroupDetailWorkspaceProps) {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [addContactsOpen, setAddContactsOpen] = useState(false);
   const [contactsToAdd, setContactsToAdd] = useState<string[]>([]);
+  const [selectedMemberIds, setSelectedMemberIds] = useState<string[]>([]);
   const [draftSegment, setDraftSegment] = useState<SegmentDefinition | null>(
     null
   );
+  const [mutating, setMutating] = useState(false);
 
   const members = useMemo(
     () => (group ? resolveGroupMembers(group, contacts) : []),
@@ -93,6 +99,35 @@ export function GroupDetailWorkspace({ groupId }: GroupDetailWorkspaceProps) {
       combinator: "AND",
       conditions: [],
     };
+
+  const handleBulkRemoveMembers = async (idsToRemove: string[]) => {
+    if (idsToRemove.length === 0 || mutating) return;
+    setMutating(true);
+    try {
+      const res = await removeContactsFromGroupAction({
+        groupId: group.id,
+        contactIds: idsToRemove,
+      });
+      if (!res.success) {
+        toast({
+          title: "Could not remove contact(s)",
+          description: res.error ?? "Permission denied.",
+          tone: "danger",
+        });
+        return;
+      }
+      setSelectedMemberIds((prev) =>
+        prev.filter((id) => !idsToRemove.includes(id))
+      );
+      toast({
+        title: `Removed ${res.data?.removed ?? idsToRemove.length} contact(s) from ${group.name}`,
+        tone: "success",
+      });
+      router.refresh();
+    } finally {
+      setMutating(false);
+    }
+  };
 
   const columns: DataTableColumn<Contact>[] = [
     {
@@ -151,13 +186,8 @@ export function GroupDetailWorkspace({ groupId }: GroupDetailWorkspaceProps) {
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => {
-              crmActions.removeMemberFromGroup(group.id, c.id);
-              toast({
-                title: `Removed ${c.name} from ${group.name}`,
-                tone: "info",
-              });
-            }}
+            disabled={mutating}
+            onClick={() => void handleBulkRemoveMembers([c.id])}
             className="h-7 gap-1 text-xs text-muted-foreground hover:text-danger"
           >
             <UserMinus className="h-3.5 w-3.5" />
@@ -291,17 +321,35 @@ export function GroupDetailWorkspace({ groupId }: GroupDetailWorkspaceProps) {
             {draftSegment ? (
               <Button
                 size="sm"
-                onClick={() => {
-                  crmActions.updateGroup(group.id, { segment: draftSegment });
-                  setDraftSegment(null);
-                  toast({
-                    title: "Dynamic segment rules saved",
-                    tone: "success",
-                  });
+                disabled={mutating}
+                onClick={async () => {
+                  setMutating(true);
+                  try {
+                    const res = await updateContactGroupAction({
+                      id: group.id,
+                      segment: draftSegment,
+                    });
+                    if (!res.success) {
+                      toast({
+                        title: "Could not save segment",
+                        description: res.error ?? "Permission denied.",
+                        tone: "danger",
+                      });
+                      return;
+                    }
+                    setDraftSegment(null);
+                    toast({
+                      title: "Dynamic segment rules saved",
+                      tone: "success",
+                    });
+                    router.refresh();
+                  } finally {
+                    setMutating(false);
+                  }
                 }}
                 className="h-7 text-xs"
               >
-                Save Segment
+                {mutating ? "Saving..." : "Save Segment"}
               </Button>
             ) : null}
           </CardHeader>
@@ -318,14 +366,42 @@ export function GroupDetailWorkspace({ groupId }: GroupDetailWorkspaceProps) {
       {/* Main grid: Members Table + Metadata/Activity */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)]">
         <Card>
-          <CardHeader className="pb-3">
+          <CardHeader className="flex flex-row items-center justify-between pb-3">
             <CardTitle>Group Members ({members.length})</CardTitle>
+            {group.type === "static" && selectedMemberIds.length > 0 ? (
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={mutating}
+                onClick={() => void handleBulkRemoveMembers(selectedMemberIds)}
+                className="h-7 gap-1 text-xs"
+              >
+                <UserMinus className="h-3 w-3" />
+                Remove {selectedMemberIds.length} Selected
+              </Button>
+            ) : null}
           </CardHeader>
           <CardContent className="px-0 pb-2">
             <DataTable
               rows={members}
               columns={columns}
               getRowId={(c) => c.id}
+              selectable={group.type === "static"}
+              selectedIds={selectedMemberIds}
+              onToggleRow={(id) =>
+                setSelectedMemberIds((prev) =>
+                  prev.includes(id)
+                    ? prev.filter((x) => x !== id)
+                    : [...prev, id]
+                )
+              }
+              onToggleAll={() => {
+                const ids = members.map((m) => m.id);
+                const allChecked = ids.every((id) =>
+                  selectedMemberIds.includes(id)
+                );
+                setSelectedMemberIds(allChecked ? [] : ids);
+              }}
               ariaLabel="Group members table"
               emptyState={
                 <EmptyState
@@ -391,9 +467,16 @@ export function GroupDetailWorkspace({ groupId }: GroupDetailWorkspaceProps) {
         onOpenChange={setEditOpen}
         editingGroup={group}
         contacts={contacts}
-        onSaveGroup={(payload) => {
-          crmActions.updateGroup(group.id, payload);
-          toast({ title: "Group updated", tone: "success" });
+        onSaveGroup={async (payload) => {
+          const res = await updateContactGroupAction({
+            id: group.id,
+            ...payload,
+          });
+          if (res.success) {
+            toast({ title: "Group updated", tone: "success" });
+            router.refresh();
+          }
+          return res;
         }}
       />
 
@@ -449,6 +532,7 @@ export function GroupDetailWorkspace({ groupId }: GroupDetailWorkspaceProps) {
               type="button"
               variant="outline"
               size="sm"
+              disabled={mutating}
               onClick={() => setAddContactsOpen(false)}
             >
               Cancel
@@ -456,17 +540,35 @@ export function GroupDetailWorkspace({ groupId }: GroupDetailWorkspaceProps) {
             <Button
               type="button"
               size="sm"
-              disabled={contactsToAdd.length === 0}
-              onClick={() => {
-                crmActions.addMembersToGroup(group.id, contactsToAdd);
-                toast({
-                  title: `Added ${contactsToAdd.length} member(s)`,
-                  tone: "success",
-                });
-                setAddContactsOpen(false);
+              disabled={contactsToAdd.length === 0 || mutating}
+              onClick={async () => {
+                if (mutating) return;
+                setMutating(true);
+                try {
+                  const res = await addContactsToGroupAction({
+                    groupId: group.id,
+                    contactIds: contactsToAdd,
+                  });
+                  if (!res.success) {
+                    toast({
+                      title: "Could not add contacts",
+                      description: res.error ?? "Permission denied.",
+                      tone: "danger",
+                    });
+                    return;
+                  }
+                  toast({
+                    title: `Added ${res.data?.added ?? contactsToAdd.length} member(s)`,
+                    tone: "success",
+                  });
+                  setAddContactsOpen(false);
+                  router.refresh();
+                } finally {
+                  setMutating(false);
+                }
               }}
             >
-              Add Selected
+              {mutating ? "Adding..." : "Add Selected"}
             </Button>
           </div>
         </div>
@@ -478,15 +580,29 @@ export function GroupDetailWorkspace({ groupId }: GroupDetailWorkspaceProps) {
         onOpenChange={setDeleteOpen}
         title={`Delete "${group.name}"?`}
         description="This removes the group while keeping individual contacts intact."
-        confirmLabel="Delete Group"
+        confirmLabel={mutating ? "Deleting..." : "Delete Group"}
         destructive
-        onConfirm={() => {
-          crmActions.deleteGroup(group.id);
-          toast({ title: `Deleted "${group.name}"`, tone: "info" });
-          router.push("/dashboard/groups");
+        onConfirm={async () => {
+          if (mutating) return;
+          setMutating(true);
+          try {
+            const res = await deleteContactGroupAction({ groupId: group.id });
+            if (!res.success) {
+              toast({
+                title: "Delete failed",
+                description: res.error ?? "Permission denied.",
+                tone: "danger",
+              });
+              return;
+            }
+            toast({ title: `Deleted "${group.name}"`, tone: "success" });
+            router.push("/dashboard/groups");
+            router.refresh();
+          } finally {
+            setMutating(false);
+          }
         }}
       />
     </div>
   );
 }
-

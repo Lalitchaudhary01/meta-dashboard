@@ -38,9 +38,9 @@ interface MemberDetailsDrawerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   roles: readonly WorkspaceRole[];
-  onUpdateMember: (id: string, patch: Partial<TeamMember>) => void;
-  onRemoveMember: (id: string) => void;
-  onResendInvite: (member: TeamMember) => void;
+  onUpdateMember: (id: string, patch: Partial<TeamMember>) => Promise<void> | void;
+  onRemoveMember: (id: string) => Promise<void> | void;
+  onResendInvite: (member: TeamMember) => Promise<void> | void;
 }
 
 const DEPARTMENTS: readonly DepartmentName[] = [
@@ -477,8 +477,8 @@ export function MemberDetailsDrawer({
         description={`Are you sure you want to suspend ${member.name}? They will immediately lose access to the inbox and workspace until reactivated.`}
         confirmLabel="Suspend Member"
         destructive
-        onConfirm={() => {
-          onUpdateMember(member.id, { status: "Suspended" });
+        onConfirm={async () => {
+          await onUpdateMember(member.id, { status: "Suspended" });
           setConfirmAction(null);
         }}
       />
@@ -504,8 +504,8 @@ export function MemberDetailsDrawer({
             : "Remove Member"
         }
         destructive
-        onConfirm={() => {
-          onRemoveMember(member.id);
+        onConfirm={async () => {
+          await onRemoveMember(member.id);
           setConfirmAction(null);
           onOpenChange(false);
         }}

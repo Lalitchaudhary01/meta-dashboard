@@ -1,7 +1,10 @@
 import { Suspense, type ReactNode } from "react";
+import Link from "next/link";
 import { redirect } from "next/navigation";
 
 import { AppShell } from "@/components/layout/app-shell";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 import { getSessionContext } from "@/lib/auth";
 import { isDatabaseConfigured } from "@/lib/prisma";
 import { loadWorkspaceBootstrap } from "@/server/services/bootstrap.service";
@@ -19,23 +22,23 @@ async function AuthenticatedDashboardGate({
 }) {
   if (!isDatabaseConfigured()) {
     return (
-      <WorkspaceSessionProvider
-        session={{
-          isDatabaseBacked: false,
-          user: null,
-          organizationId: null,
-          organizationName: null,
-          permissions: [],
-        }}
-      >
-        <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-center text-[11px] text-amber-800 dark:text-amber-300">
-          PostgreSQL <code className="font-mono">DATABASE_URL</code> is not
-          configured yet — running local frontend preview. Configure{" "}
-          <code className="font-mono">.env</code> and run Prisma migrations to
-          enable persistence.
-        </div>
-        <AppShell>{children}</AppShell>
-      </WorkspaceSessionProvider>
+      <div className="flex min-h-screen items-center justify-center bg-background px-4">
+        <Card className="w-full max-w-md border border-border bg-card p-6 shadow-sm space-y-4">
+          <h1 className="text-base font-semibold text-foreground">
+            Database Configuration Required
+          </h1>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            PostgreSQL <code className="font-mono">DATABASE_URL</code> and{" "}
+            <code className="font-mono">AUTH_SECRET</code> must be configured in{" "}
+            <code className="font-mono">.env</code> to authenticate sessions and
+            load organization data. See{" "}
+            <code className="font-mono">docs/AUTHENTICATION.md</code>.
+          </p>
+          <Button asChild variant="outline" size="sm" className="w-full">
+            <Link href="/login">Go to Sign In</Link>
+          </Button>
+        </Card>
+      </div>
     );
   }
 
@@ -54,6 +57,7 @@ async function AuthenticatedDashboardGate({
         organizationId: bootstrap.organizationId,
         organizationName: bootstrap.organizationName,
         permissions: bootstrap.permissions,
+        memberships: bootstrap.memberships,
       }}
       serverState={bootstrap.state}
     >

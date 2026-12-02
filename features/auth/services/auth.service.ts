@@ -304,3 +304,4 @@ export async function revokeCurrentSession(): Promise<void> {
   }
   await clearSessionCookies();
 }
+

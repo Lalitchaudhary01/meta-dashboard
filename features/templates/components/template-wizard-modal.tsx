@@ -7,6 +7,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Plus,
+  Send,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -17,12 +18,16 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  TEMPLATE_LANGUAGES,
+  TEMPLATE_LIMITS,
+} from "../constants/template.constants";
+import type { TemplateSavePayload } from "../hooks/use-templates-manager";
+import {
   templateWizardSchema,
   type TemplateWizardValues,
 } from "../schemas/template.schema";
 import {
   extractTemplateVariables,
-  getTemplateEstimatedCost,
   validateTemplateButtons,
 } from "../services/template.client.service";
 import { cn } from "@/lib/utils";
@@ -31,7 +36,6 @@ import type {
   TemplateButton,
   TemplateButtonType,
   TemplateHeaderType,
-  TemplateStatus,
 } from "@/types/modules";
 
 const STEPS = [
@@ -46,18 +50,17 @@ interface TemplateWizardModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editingTemplate?: ManagedTemplate | null;
-  onSaveTemplate: (
-    payload: Omit<
-      ManagedTemplate,
-      "id" | "createdAt" | "updatedAt" | "sentCount" | "deliveredCount" | "readCount"
-    >
-  ) => void;
+  metaConfigured: boolean;
+  saving?: boolean;
+  onSaveTemplate: (payload: TemplateSavePayload) => Promise<boolean>;
 }
 
 export function TemplateWizardModal({
   open,
   onOpenChange,
   editingTemplate,
+  metaConfigured,
+  saving = false,
   onSaveTemplate,
 }: TemplateWizardModalProps) {
   return (
@@ -65,13 +68,19 @@ export function TemplateWizardModal({
       open={open}
       onOpenChange={onOpenChange}
       title={editingTemplate ? "Edit Message Template" : "Create Message Template"}
-      description="Build a WhatsApp Business template. Live submission and approval require Meta Cloud API integration."
+      description={
+        metaConfigured
+          ? "Build a Meta-compliant WhatsApp template, preview variables in real time, and submit for approval."
+          : "Build and save templates as local Drafts. Connect Meta Cloud API credentials under Channels to submit for review."
+      }
       maxWidthClass="max-w-3xl"
     >
       {open ? (
         <TemplateWizardContent
           key={editingTemplate?.id ?? "new"}
           editingTemplate={editingTemplate}
+          metaConfigured={metaConfigured}
+          saving={saving}
           onClose={() => onOpenChange(false)}
           onSaveTemplate={onSaveTemplate}
         />
@@ -82,12 +91,16 @@ export function TemplateWizardModal({
 
 function TemplateWizardContent({
   editingTemplate,
+  metaConfigured,
+  saving,
   onClose,
   onSaveTemplate,
 }: {
   editingTemplate?: ManagedTemplate | null;
+  metaConfigured: boolean;
+  saving: boolean;
   onClose: () => void;
-  onSaveTemplate: TemplateWizardModalProps["onSaveTemplate"];
+  onSaveTemplate: (payload: TemplateSavePayload) => Promise<boolean>;
 }) {
   const [step, setStep] = useState(1);
   const [sampleValues, setSampleValues] = useState<Record<string, string>>(
@@ -113,7 +126,7 @@ function TemplateWizardContent({
       : {
           name: "",
           category: "Utility",
-          language: "English (US)",
+          language: "en_US",
           headerType: "none",
           headerText: "",
           body: "Hi {{1}}, your request {{2}} has been updated. Reply here if you need assistance.",
@@ -130,6 +143,20 @@ function TemplateWizardContent({
   const language = useWatch({ control: form.control, name: "language" });
 
   const variables = useMemo(() => extractTemplateVariables(body), [body]);
+  const missingSampleVars = useMemo(
+    () => variables.filter((v) => !(sampleValues[v] ?? "").trim()),
+    [variables, sampleValues]
+  );
+
+  const languageOptions = useMemo(() => {
+    const known = TEMPLATE_LANGUAGES.some(
+      (l) => l.code === language || l.label === language
+    );
+    if (!known && language) {
+      return [...TEMPLATE_LANGUAGES, { code: language, label: language }];
+    }
+    return TEMPLATE_LANGUAGES;
+  }, [language]);
 
   async function handleNext() {
     if (step === 1) {
@@ -139,12 +166,21 @@ function TemplateWizardContent({
     if (step === 2) {
       const ok = await form.trigger(["headerType", "headerText"]);
       if (!ok) return;
+      if (headerType === "text" && !headerText.trim()) {
+        form.setError("headerText", {
+          type: "manual",
+          message: "Header text is required when header type is Text",
+        });
+        return;
+      }
     }
     if (step === 3) {
       const ok = await form.trigger(["body"]);
       if (!ok) return;
     }
     if (step === 4) {
+      const ok = await form.trigger(["footer"]);
+      if (!ok) return;
       const err = validateTemplateButtons(buttons);
       if (err) {
         setButtonError(err);
@@ -156,11 +192,11 @@ function TemplateWizardContent({
   }
 
   function addButton(type: TemplateButtonType) {
-    if (buttons.length >= 3) return;
+    if (buttons.length >= TEMPLATE_LIMITS.MAX_BUTTONS) return;
     setButtons((prev) => [
       ...prev,
       {
-        id: `btn-${prev.length + 1}-${type}`,
+        id: `btn-${Date.now()}-${prev.length + 1}`,
         type,
         label:
           type === "quick_reply"
@@ -182,12 +218,21 @@ function TemplateWizardContent({
   function insertNextVariable() {
     const nextNum =
       variables.length > 0 ? Math.max(...variables.map(Number)) + 1 : 1;
-    form.setValue("body", `${body} {{${nextNum}}}`);
+    form.setValue("body", `${body} {{${nextNum}}}`, { shouldValidate: true });
   }
 
-  function submitFinal(targetStatus: TemplateStatus) {
+  async function submitFinal(submitAfterCreate: boolean) {
+    const valid = await form.trigger();
+    if (!valid) return;
+    const btnErr = validateTemplateButtons(buttons);
+    if (btnErr) {
+      setButtonError(btnErr);
+      setStep(4);
+      return;
+    }
+
     const values = form.getValues();
-    onSaveTemplate({
+    const ok = await onSaveTemplate({
       name: values.name,
       category: values.category,
       language: values.language,
@@ -195,18 +240,14 @@ function TemplateWizardContent({
       headerText: values.headerText || undefined,
       body: values.body,
       footer: values.footer || undefined,
-      ctaLabel: buttons[0]?.label,
-      variables,
-      estimatedCostPerMessageUsd: getTemplateEstimatedCost(values.category),
-      status: targetStatus,
-      approvalNote:
-        targetStatus === "Pending"
-          ? "Submitted in Demo Mode — awaiting Meta Cloud API integration for live review."
-          : "Saved locally as a template draft.",
-      sampleValues,
       buttons,
+      sampleValues,
+      whatsappAccountId: editingTemplate?.whatsappAccountId ?? null,
+      submitAfterCreate,
     });
-    onClose();
+    if (ok) {
+      onClose();
+    }
   }
 
   return (
@@ -218,19 +259,21 @@ function TemplateWizardContent({
           const active = step === num;
           const done = step > num;
           return (
-            <span
+            <button
               key={label}
+              type="button"
+              onClick={() => setStep(num)}
               className={cn(
-                "rounded-md px-2 py-1 text-[11px] font-medium",
+                "rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors",
                 active
                   ? "bg-primary text-primary-foreground"
                   : done
                     ? "bg-primary-light text-primary-light-foreground"
-                    : "bg-secondary text-muted-foreground"
+                    : "bg-secondary text-muted-foreground hover:text-foreground"
               )}
             >
               {label}
-            </span>
+            </button>
           );
         })}
       </div>
@@ -246,9 +289,12 @@ function TemplateWizardContent({
               placeholder="e.g. order_shipping_confirmation"
               {...form.register("name")}
             />
-            <p className="text-[11px] text-tertiary">
-              Lowercase alphanumeric characters and underscores only.
-            </p>
+            <div className="flex items-center justify-between text-[11px] text-tertiary">
+              <span>Lowercase alphanumeric characters and underscores only.</span>
+              <span className="tabular-nums">
+                {nameValue.length} / {TEMPLATE_LIMITS.NAME_MAX}
+              </span>
+            </div>
             {form.formState.errors.name ? (
               <p className="text-[11px] text-danger">
                 {form.formState.errors.name.message}
@@ -262,8 +308,8 @@ function TemplateWizardContent({
                 Category
               </label>
               <Select {...form.register("category")}>
-                <option value="Marketing">Marketing</option>
                 <option value="Utility">Utility</option>
+                <option value="Marketing">Marketing</option>
                 <option value="Authentication">Authentication</option>
               </Select>
             </div>
@@ -273,11 +319,11 @@ function TemplateWizardContent({
                 Language
               </label>
               <Select {...form.register("language")}>
-                <option value="English (US)">English (US)</option>
-                <option value="English (UK)">English (UK)</option>
-                <option value="English (IN)">English (IN)</option>
-                <option value="Spanish">Spanish</option>
-                <option value="Arabic">Arabic</option>
+                {languageOptions.map((lang) => (
+                  <option key={lang.code} value={lang.code}>
+                    {lang.label} ({lang.code})
+                  </option>
+                ))}
               </Select>
             </div>
           </div>
@@ -286,55 +332,76 @@ function TemplateWizardContent({
 
       {/* Step 2: Header Configuration */}
       {step === 2 ? (
-        <div className="space-y-4 py-1">
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-            {(
-              [
-                ["none", "No Header"],
-                ["text", "Text"],
-                ["image", "Image"],
-                ["video", "Video"],
-                ["document", "Document"],
-              ] as const
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => form.setValue("headerType", val as TemplateHeaderType)}
-                className={cn(
-                  "rounded-lg border px-3 py-2.5 text-xs font-medium transition-colors cursor-pointer",
-                  headerType === val
-                    ? "border-primary bg-primary-light/60 text-foreground"
-                    : "border-border hover:bg-accent/50 text-muted-foreground"
-                )}
-              >
-                {label}
-              </button>
-            ))}
+        <div className="grid grid-cols-1 gap-4 py-1 md:grid-cols-2">
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {(
+                [
+                  ["none", "No Header"],
+                  ["text", "Text"],
+                  ["image", "Image"],
+                  ["video", "Video"],
+                  ["document", "Document"],
+                ] as const
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() =>
+                    form.setValue("headerType", val as TemplateHeaderType)
+                  }
+                  className={cn(
+                    "rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer",
+                    headerType === val
+                      ? "border-primary bg-primary-light/60 text-foreground"
+                      : "border-border hover:bg-accent/50 text-muted-foreground"
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {headerType !== "none" ? (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium text-foreground">
+                    {headerType === "text"
+                      ? "Header Text *"
+                      : `${headerType.toUpperCase()} Sample Handle / Label`}
+                  </label>
+                  <span className="text-[11px] text-tertiary tabular-nums">
+                    {headerText.length} / {TEMPLATE_LIMITS.HEADER_TEXT_MAX}
+                  </span>
+                </div>
+                <Input
+                  placeholder={
+                    headerType === "text"
+                      ? "e.g. Order Dispatched"
+                      : `Sample ${headerType} handle or caption`
+                  }
+                  {...form.register("headerText")}
+                />
+                {form.formState.errors.headerText ? (
+                  <p className="text-[11px] text-danger">
+                    {form.formState.errors.headerText.message}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
-          {headerType !== "none" ? (
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-foreground">
-                {headerType === "text"
-                  ? "Header Text"
-                  : `${headerType.toUpperCase()} Sample Label`}
-              </label>
-              <Input
-                placeholder={
-                  headerType === "text"
-                    ? "e.g. Order Dispatched"
-                    : `Sample ${headerType} filename or caption`
-                }
-                {...form.register("headerText")}
-              />
-              {form.formState.errors.headerText ? (
-                <p className="text-[11px] text-danger">
-                  {form.formState.errors.headerText.message}
-                </p>
-              ) : null}
-            </div>
-          ) : null}
+          <div className="space-y-2">
+            <p className="text-xs font-semibold text-foreground">Live Preview</p>
+            <TemplatePreview
+              headerType={headerType}
+              headerText={headerText}
+              body={body}
+              footer={footer}
+              sampleValues={sampleValues}
+              buttons={buttons}
+            />
+          </div>
         </div>
       ) : null}
 
@@ -361,8 +428,10 @@ function TemplateWizardContent({
               {...form.register("body")}
             />
             <div className="flex items-center justify-between text-[11px] text-tertiary tabular-nums">
-              <span>Use {`{{1}}`}, {`{{2}}`} for dynamic values</span>
-              <span>{body.length} / 1,024 chars</span>
+              <span>Sequential placeholders: {`{{1}}`}, {`{{2}}`}</span>
+              <span>
+                {body.length} / {TEMPLATE_LIMITS.BODY_MAX} chars
+              </span>
             </div>
             {form.formState.errors.body ? (
               <p className="text-[11px] text-danger">
@@ -372,9 +441,16 @@ function TemplateWizardContent({
 
             {variables.length > 0 ? (
               <div className="space-y-2 rounded-lg border border-border bg-background/60 p-3">
-                <p className="text-xs font-semibold text-foreground">
-                  Sample Variable Values
-                </p>
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-semibold text-foreground">
+                    Example Variable Values
+                  </p>
+                  {missingSampleVars.length > 0 ? (
+                    <span className="text-[10.5px] font-medium text-warning">
+                      Required for Meta submission
+                    </span>
+                  ) : null}
+                </div>
                 {variables.map((v) => (
                   <div key={v} className="flex items-center gap-2">
                     <span className="w-12 font-mono text-xs text-muted-foreground">
@@ -416,26 +492,36 @@ function TemplateWizardContent({
         <div className="grid grid-cols-1 gap-4 py-1 md:grid-cols-2">
           <div className="space-y-3">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-foreground">
-                Optional Footer
-              </label>
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-medium text-foreground">
+                  Optional Footer
+                </label>
+                <span className="text-[11px] text-tertiary tabular-nums">
+                  {footer.length} / {TEMPLATE_LIMITS.FOOTER_MAX}
+                </span>
+              </div>
               <Input
                 placeholder="e.g. Reply STOP to unsubscribe"
                 {...form.register("footer")}
               />
+              {form.formState.errors.footer ? (
+                <p className="text-[11px] text-danger">
+                  {form.formState.errors.footer.message}
+                </p>
+              ) : null}
             </div>
 
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-foreground">
-                  Buttons ({buttons.length}/3)
+                  Buttons ({buttons.length}/{TEMPLATE_LIMITS.MAX_BUTTONS})
                 </span>
                 <div className="flex gap-1">
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={buttons.length >= 3}
+                    disabled={buttons.length >= TEMPLATE_LIMITS.MAX_BUTTONS}
                     onClick={() => addButton("quick_reply")}
                     className="h-7 px-2 text-[11px]"
                   >
@@ -445,7 +531,7 @@ function TemplateWizardContent({
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={buttons.length >= 3}
+                    disabled={buttons.length >= TEMPLATE_LIMITS.MAX_BUTTONS}
                     onClick={() => addButton("url")}
                     className="h-7 px-2 text-[11px]"
                   >
@@ -455,7 +541,7 @@ function TemplateWizardContent({
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={buttons.length >= 3}
+                    disabled={buttons.length >= TEMPLATE_LIMITS.MAX_BUTTONS}
                     onClick={() => addButton("phone")}
                     className="h-7 px-2 text-[11px]"
                   >
@@ -489,6 +575,7 @@ function TemplateWizardContent({
                     </div>
                     <Input
                       value={btn.label}
+                      maxLength={TEMPLATE_LIMITS.BUTTON_LABEL_MAX}
                       onChange={(e) =>
                         setButtons((prev) =>
                           prev.map((item) =>
@@ -498,7 +585,7 @@ function TemplateWizardContent({
                           )
                         )
                       }
-                      placeholder="Button label"
+                      placeholder="Button label (max 25 chars)"
                       className="h-7 text-xs"
                     />
                     {btn.type !== "quick_reply" ? (
@@ -567,26 +654,42 @@ function TemplateWizardContent({
                 <span className="text-muted-foreground">Variables</span>
                 <span className="text-foreground">{variables.length}</span>
               </div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Buttons</span>
+                <span className="text-foreground">{buttons.length}</span>
+              </div>
             </div>
 
             <div className="rounded-lg border border-emerald-200/70 bg-primary-light/40 p-3 text-xs space-y-1.5 dark:border-emerald-900/50">
               <p className="flex items-center gap-1.5 font-semibold text-foreground">
                 <CheckCircle2 className="h-4 w-4 text-primary" />
-                <span>Validation Passed</span>
+                <span>Schema & Syntax Valid</span>
               </p>
               <p className="text-muted-foreground leading-relaxed">
-                Meta template syntax, naming convention, and character limits are
-                valid.
+                Naming, variable sequencing, character limits, and buttons pass
+                Meta Cloud API rules.
               </p>
             </div>
 
-            <div className="flex items-start gap-2 rounded-lg border border-amber-200/70 bg-warning-soft/50 p-3 text-xs dark:border-amber-900/50">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
-              <span className="text-muted-foreground leading-relaxed">
-                Demo Mode: Actual Meta Cloud API submission and approval status
-                sync will run once your WhatsApp Business account is connected.
-              </span>
-            </div>
+            {!metaConfigured ? (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-200/70 bg-warning-soft/50 p-3 text-xs dark:border-amber-900/50">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                <span className="text-muted-foreground leading-relaxed">
+                  Meta Cloud API credentials are not configured yet. You can save
+                  this template as a local <strong>Draft</strong> now, and submit
+                  once your WABA account is connected.
+                </span>
+              </div>
+            ) : missingSampleVars.length > 0 ? (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-200/70 bg-warning-soft/50 p-3 text-xs dark:border-amber-900/50">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                <span className="text-muted-foreground leading-relaxed">
+                  Add example values in Step 3 for{" "}
+                  {missingSampleVars.map((v) => `{{${v}}}`).join(", ")} before
+                  submitting to Meta review.
+                </span>
+              </div>
+            ) : null}
           </div>
 
           <TemplatePreview
@@ -606,14 +709,20 @@ function TemplateWizardContent({
           type="button"
           variant="outline"
           size="sm"
-          disabled={step === 1}
+          disabled={step === 1 || saving}
           onClick={() => setStep((s) => Math.max(1, s - 1))}
         >
           Back
         </Button>
 
         <div className="flex items-center gap-2">
-          <Button type="button" variant="ghost" size="sm" onClick={onClose}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={saving}
+            onClick={onClose}
+          >
             Cancel
           </Button>
           {step < 5 ? (
@@ -626,16 +735,24 @@ function TemplateWizardContent({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => submitFinal("Draft")}
+                disabled={saving}
+                onClick={() => void submitFinal(false)}
               >
-                Save as Draft
+                {saving ? "Saving..." : "Save as Draft"}
               </Button>
               <Button
                 type="button"
                 size="sm"
-                onClick={() => submitFinal("Pending")}
+                disabled={
+                  saving || !metaConfigured || missingSampleVars.length > 0
+                }
+                onClick={() => void submitFinal(true)}
+                className="gap-1.5"
               >
-                Submit for Review (Demo)
+                <Send className="h-3.5 w-3.5" />
+                <span>
+                  {metaConfigured ? "Save & Submit to Meta" : "Meta API Required"}
+                </span>
               </Button>
             </>
           )}
@@ -644,4 +761,3 @@ function TemplateWizardContent({
     </div>
   );
 }
-

@@ -12,3 +12,4 @@ export interface ForgotPasswordResponse {
   submitted: boolean;
   message: string;
 }
+

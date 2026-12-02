@@ -38,10 +38,10 @@ interface ContactDetailsDrawerProps {
   campaigns: readonly Campaign[];
   onEdit: (contact: Contact) => void;
   onDeleteRequest: (contact: Contact) => void;
-  onAddTag: (contactId: string, tag: string) => void;
-  onRemoveTag: (contactId: string, tag: string) => void;
-  onAddToGroup: (contactId: string, groupId: string) => void;
-  onAddNote: (contactId: string, content: string) => void;
+  onAddTag: (contactId: string, tag: string) => Promise<void> | void;
+  onRemoveTag: (contactId: string, tag: string) => Promise<void> | void;
+  onAddToGroup: (contactId: string, groupId: string) => Promise<void> | void;
+  onAddNote: (contactId: string, content: string) => Promise<void> | void;
 }
 
 export function ContactDetailsDrawer({

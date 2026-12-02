@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { Building2, Globe, Palette, Sparkles } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { Building2, Globe, Palette, ShieldCheck } from "lucide-react";
 
 import { BusinessInformationForm } from "./business-information-form";
 import {
@@ -11,9 +12,16 @@ import {
 } from "./general-preferences-panels";
 import { SettingsLayout } from "@/components/shared/settings/settings-layout";
 import { WorkspaceProfileForm } from "./workspace-profile-form";
-import { crmActions, useCrmState } from "@/lib/crm-store";
+import { useCrmState } from "@/lib/crm-store";
 import { cn } from "@/lib/utils";
 import { useToast } from "@/providers/toast-provider";
+import {
+  updateBusinessInformationSettingsAction,
+  updateMessagingSettingsAction,
+  updateRegionalSettingsAction,
+  updateWorkspacePrefsAction,
+  updateWorkspaceProfileSettingsAction,
+} from "../actions/settings.action";
 
 type GeneralTab = "profile" | "regional" | "appearance";
 
@@ -28,9 +36,11 @@ const TABS: readonly {
 ];
 
 export function GeneralSettingsWorkspace() {
+  const router = useRouter();
   const { workspaceSettings, whatsappAccounts } = useCrmState();
   const { toast } = useToast();
   const [tab, setTab] = useState<GeneralTab>("profile");
+  const [savingSection, setSavingSection] = useState<string | null>(null);
 
   return (
     <SettingsLayout
@@ -61,30 +71,64 @@ export function GeneralSettingsWorkspace() {
         })}
       </div>
 
+      {savingSection ? (
+        <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          Saving {savingSection}...
+        </div>
+      ) : null}
+
       {tab === "profile" ? (
         <div className="space-y-6">
           <WorkspaceProfileForm
             key={JSON.stringify(workspaceSettings.profile)}
             profile={workspaceSettings.profile}
-            onSave={(profile) => {
-              crmActions.updateWorkspaceSettings({ profile });
-              toast({
-                title: "Workspace profile saved",
-                description: "Updated company identity details in demo state.",
-                tone: "success",
-              });
+            onSave={async (profile) => {
+              setSavingSection("workspace profile");
+              try {
+                const res = await updateWorkspaceProfileSettingsAction(profile);
+                if (!res.success) {
+                  toast({
+                    title: "Could not save profile",
+                    description: res.error ?? "Validation or permission error.",
+                    tone: "danger",
+                  });
+                  return;
+                }
+                toast({
+                  title: "Workspace profile saved",
+                  description: "Updated organization identity in PostgreSQL.",
+                  tone: "success",
+                });
+                router.refresh();
+              } finally {
+                setSavingSection(null);
+              }
             }}
           />
           <BusinessInformationForm
             key={JSON.stringify(workspaceSettings.business)}
             business={workspaceSettings.business}
-            onSave={(business) => {
-              crmActions.updateWorkspaceSettings({ business });
-              toast({
-                title: "Business information saved",
-                description: "Updated address and business timezone defaults.",
-                tone: "success",
-              });
+            onSave={async (business) => {
+              setSavingSection("business information");
+              try {
+                const res = await updateBusinessInformationSettingsAction(business);
+                if (!res.success) {
+                  toast({
+                    title: "Could not save business information",
+                    description: res.error ?? "Validation or permission error.",
+                    tone: "danger",
+                  });
+                  return;
+                }
+                toast({
+                  title: "Business information saved",
+                  description: "Updated address and business timezone defaults.",
+                  tone: "success",
+                });
+                router.refresh();
+              } finally {
+                setSavingSection(null);
+              }
             }}
           />
         </div>
@@ -95,26 +139,54 @@ export function GeneralSettingsWorkspace() {
           <RegionalPreferencesCard
             key={JSON.stringify(workspaceSettings.regional)}
             regional={workspaceSettings.regional}
-            onSave={(regional) => {
-              crmActions.updateWorkspaceSettings({ regional });
-              toast({
-                title: "Regional preferences saved",
-                description: "Updated date, time, language, and currency formats.",
-                tone: "success",
-              });
+            onSave={async (regional) => {
+              setSavingSection("regional preferences");
+              try {
+                const res = await updateRegionalSettingsAction(regional);
+                if (!res.success) {
+                  toast({
+                    title: "Could not save regional preferences",
+                    description: res.error ?? "Validation or permission error.",
+                    tone: "danger",
+                  });
+                  return;
+                }
+                toast({
+                  title: "Regional preferences saved",
+                  description: "Updated date, time, language, and currency formats.",
+                  tone: "success",
+                });
+                router.refresh();
+              } finally {
+                setSavingSection(null);
+              }
             }}
           />
           <MessagingPreferencesCard
             key={JSON.stringify(workspaceSettings.messaging)}
             messaging={workspaceSettings.messaging}
             whatsappAccounts={whatsappAccounts}
-            onSave={(messaging) => {
-              crmActions.updateWorkspaceSettings({ messaging });
-              toast({
-                title: "Messaging preferences saved",
-                description: "Updated default WhatsApp channel and template rules.",
-                tone: "success",
-              });
+            onSave={async (messaging) => {
+              setSavingSection("messaging preferences");
+              try {
+                const res = await updateMessagingSettingsAction(messaging);
+                if (!res.success) {
+                  toast({
+                    title: "Could not save messaging preferences",
+                    description: res.error ?? "Validation or permission error.",
+                    tone: "danger",
+                  });
+                  return;
+                }
+                toast({
+                  title: "Messaging preferences saved",
+                  description: "Updated default WhatsApp channel and template rules.",
+                  tone: "success",
+                });
+                router.refresh();
+              } finally {
+                setSavingSection(null);
+              }
             }}
           />
         </div>
@@ -124,24 +196,38 @@ export function GeneralSettingsWorkspace() {
         <AppearanceAndWorkspaceCard
           key={JSON.stringify(workspaceSettings.workspacePrefs)}
           workspacePrefs={workspaceSettings.workspacePrefs}
-          onSave={(workspacePrefs) => {
-            crmActions.updateWorkspaceSettings({ workspacePrefs });
-            toast({
-              title: "Workspace preferences saved",
-              description: "Saved UI density and dashboard navigation defaults.",
-              tone: "success",
-            });
+          onSave={async (workspacePrefs) => {
+            setSavingSection("workspace preferences");
+            try {
+              const res = await updateWorkspacePrefsAction(workspacePrefs);
+              if (!res.success) {
+                toast({
+                  title: "Could not save workspace preferences",
+                  description: res.error ?? "Validation or permission error.",
+                  tone: "danger",
+                });
+                return;
+              }
+              toast({
+                title: "Workspace preferences saved",
+                description: "Saved UI density and dashboard navigation defaults.",
+                tone: "success",
+              });
+              router.refresh();
+            } finally {
+              setSavingSection(null);
+            }
           }}
         />
       ) : null}
 
       <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3.5 py-2.5 text-[11px] text-muted-foreground">
-        <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
+        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" />
         <span>
-          Workspace preferences persist locally in your browser&apos;s demo store.
+          Organization settings are scoped to your active tenant and enforced
+          with server-side RBAC permissions.
         </span>
       </div>
     </SettingsLayout>
   );
 }
-

@@ -3,6 +3,7 @@ export {
   bulkUpdateMemberRoleAction,
   inviteMemberAction,
   removeMemberAction,
+  resendInvitationAction,
   updateMemberAction,
 } from "./actions/team.action";
 export * from "./schemas/team.schema";

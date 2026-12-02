@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes, scryptSync } from "node:crypto";
 import test from "node:test";
 
 import {
@@ -12,25 +12,241 @@ import {
   verifyPassword,
 } from "../lib/auth/encryption";
 import {
+  clampSessionTimeoutMinutes,
+  signSessionCookieValue,
+  verifySignedSessionCookie,
+} from "../lib/auth/session-cookie";
+import { isSameOriginHost } from "../lib/auth/session";
+import {
+  DEFAULT_ROLE_DEFINITIONS,
+  SYSTEM_ROLE_NAMES,
   hasPermission,
+  isAdminRoleName,
   isDisallowedRoleName,
   preventsSelfAdminLockout,
 } from "../lib/permissions/rbac";
+import {
+  forgotPasswordSchema,
+  loginSchema,
+  registerSchema,
+  resetPasswordSchema,
+} from "../features/auth/schemas/auth.schema";
+import { isPasswordResetTokenUsable } from "../features/auth/services/auth.service";
+import {
+  acceptInvitationSchema,
+  createOrganizationSchema,
+  switchOrganizationSchema,
+} from "../features/organizations/schemas/organization.schema";
+import { canAssignTargetRole } from "../features/organizations/services/organization.service";
 import { checkRateLimit } from "../server/middleware/rate-limit";
 import { filterEligibleMarketingRecipients } from "../features/contacts/services/consent.helpers";
+import {
+  buildContactsCsv,
+  filterAndSortContacts,
+  parseCsvText,
+  validateCsvImportRows,
+} from "../features/contacts/services/contact.client.service";
+import {
+  bulkDeleteContactsSchema,
+  createContactInputSchema,
+  getContactsQuerySchema,
+  importContactsInputSchema,
+  MAX_CSV_IMPORT_BYTES,
+  MAX_CSV_IMPORT_ROWS,
+  updateContactInputSchema,
+} from "../features/contacts/schemas/contact.schema";
+import { validateImportPayloadLimits } from "../features/contacts/services/contact.server.service";
+import { mapPrismaContactToDto } from "../features/contacts/repositories/contact.repository";
+import {
+  addContactsToGroupSchema,
+  createGroupInputSchema,
+  removeContactsFromGroupSchema,
+  updateGroupInputSchema,
+} from "../features/contact-groups/schemas/group.schema";
+import {
+  buildGroupsCsv,
+  resolveGroupMembers,
+} from "../features/contact-groups/services/group.client.service";
 import { normalizePhoneE164 } from "../server/integrations/meta-whatsapp.service";
 import { isServiceWindowActive } from "../features/inbox/services/service-window.helpers";
 import { validateWorkflowNodesForActivation } from "../features/automation/services/workflow.helpers";
+import {
+  getWhatsAppEnvStatus,
+  isValidGraphApiVersion,
+  resolveGraphRuntimeConfig,
+} from "../server/integrations/whatsapp/meta/meta-whatsapp.config";
+import { MetaWhatsAppClient } from "../server/integrations/whatsapp/meta/meta-whatsapp.client";
+import { MetaWhatsAppError } from "../server/integrations/whatsapp/meta/meta-whatsapp.errors";
+import {
+  buildLocationMessagePayload,
+  buildMediaMessagePayload,
+  buildTemplateMessagePayload,
+  buildTextMessagePayload,
+  mapInboundWebhookMessage,
+} from "../server/integrations/whatsapp/meta/meta-whatsapp.mapper";
+import {
+  verifyMetaWebhookChallenge,
+  verifyMetaWebhookSignature,
+} from "../server/integrations/whatsapp/services/whatsapp-api.service";
+import {
+  isValidMessageStatusTransition,
+  parseProviderUnixTimestamp,
+  splitCountryAndPhone,
+} from "../server/integrations/whatsapp/services/inbound-webhook.service";
+import { createWhatsAppAccountSchema } from "../features/whatsapp-accounts/schemas/whatsapp-account.schema";
+import {
+  sendMediaMessageSchema,
+  sendTemplateMessageSchema,
+  sendTextMessageSchema,
+} from "../features/whatsapp-messaging/schemas/messaging.schema";
+import { assignConversationSchema } from "../features/conversations/schemas/conversation.schema";
+import {
+  createTemplateSchema,
+  getTemplatesQuerySchema,
+  updateTemplateSchema,
+} from "../features/templates/schemas/template.schema";
+import {
+  extractTemplateVariables,
+  validateSequentialVariables,
+  validateTemplateButtons,
+} from "../features/templates/services/template.client.service";
+import {
+  buildMetaTemplatePayload,
+  mapMetaLanguageCode,
+  mapMetaTemplateStatusToPrisma,
+} from "../server/integrations/whatsapp/meta/meta-whatsapp.mapper";
+import { renderManagedTemplateBody } from "../lib/utils/template-render";
 
 const TEST_AES_KEY =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-test("Authentication: scrypt password hashing verifies valid passwords and rejects mismatches", () => {
+test("Authentication: bcrypt password hashing verifies valid passwords, rejects mismatches, and supports legacy scrypt", () => {
   const hash = hashPassword("StrongPass!2026");
-  assert.ok(hash.startsWith("scrypt:"));
+  assert.ok(hash.startsWith("$2"));
+  assert.notEqual(hash, "StrongPass!2026");
   assert.equal(verifyPassword("StrongPass!2026", hash), true);
   assert.equal(verifyPassword("WrongPass!2026", hash), false);
   assert.equal(verifyPassword("StrongPass!2026", "invalid-format"), false);
+
+  // Backward compatibility check for pre-Phase-2 scrypt hashes
+  const salt = randomBytes(16).toString("hex");
+  const legacyHash = `scrypt:${salt}:${scryptSync("LegacyPass!2026", salt, 64).toString("hex")}`;
+  assert.equal(verifyPassword("LegacyPass!2026", legacyHash), true);
+  assert.equal(verifyPassword("WrongPass", legacyHash), false);
+});
+
+test("Session security: HMAC signed session cookies reject tampered values and clamp timeouts", () => {
+  const prevSecret = process.env.AUTH_SECRET;
+  process.env.AUTH_SECRET = "test-auth-secret-minimum-32-characters-long";
+
+  try {
+    const raw = generateSecureToken("sess");
+    const signed = signSessionCookieValue(raw);
+    assert.equal(verifySignedSessionCookie(signed), raw);
+    assert.equal(verifySignedSessionCookie(`${raw}.tampered_sig`), null);
+    assert.equal(verifySignedSessionCookie("malformed"), null);
+
+    assert.equal(clampSessionTimeoutMinutes(5), 15);
+    assert.equal(clampSessionTimeoutMinutes(60), 60);
+    assert.equal(clampSessionTimeoutMinutes(999999), 60 * 24 * 30);
+    assert.equal(clampSessionTimeoutMinutes(null), 60 * 24 * 7);
+  } finally {
+    process.env.AUTH_SECRET = prevSecret;
+  }
+});
+
+test("CSRF / Origin guard: accepts same-origin requests and blocks cross-origin mutations", () => {
+  assert.equal(isSameOriginHost("https://app.connectflow.io", "app.connectflow.io"), true);
+  assert.equal(isSameOriginHost("https://evil.example.com", "app.connectflow.io"), false);
+  assert.equal(isSameOriginHost("not-a-valid-url", "app.connectflow.io"), false);
+  assert.equal(isSameOriginHost(null, "app.connectflow.io"), true);
+});
+
+test("Password reset tokens: enforces pwreset prefix and expiration timestamp", () => {
+  const now = new Date("2026-12-02T12:00:00Z");
+  assert.equal(
+    isPasswordResetTokenUsable(
+      { identifier: "pwreset:user-123", expires: new Date("2026-12-02T12:15:00Z") },
+      now
+    ),
+    true
+  );
+  assert.equal(
+    isPasswordResetTokenUsable(
+      { identifier: "pwreset:user-123", expires: new Date("2026-12-02T11:59:00Z") },
+      now
+    ),
+    false
+  );
+  assert.equal(
+    isPasswordResetTokenUsable(
+      { identifier: "other:user-123", expires: new Date("2026-12-02T12:30:00Z") },
+      now
+    ),
+    false
+  );
+  assert.equal(isPasswordResetTokenUsable(null, now), false);
+});
+
+test("Auth & Organization validation schemas enforce strong passwords, matching confirmation, and valid UUIDs", () => {
+  assert.equal(loginSchema.safeParse({ email: "a@b.com", password: "x" }).success, true);
+  assert.equal(forgotPasswordSchema.safeParse({ email: "bad-email" }).success, false);
+
+  assert.equal(
+    registerSchema.safeParse({
+      name: "Aarav",
+      organizationName: "Acme",
+      email: "aarav@acme.io",
+      password: "weak",
+    }).success,
+    false
+  );
+
+  assert.equal(
+    resetPasswordSchema.safeParse({
+      token: "rst_token_123456789012345",
+      password: "StrongPass!2026",
+      confirmPassword: "DifferentPass!2026",
+    }).success,
+    false
+  );
+
+  assert.equal(
+    resetPasswordSchema.safeParse({
+      token: "rst_token_123456789012345",
+      password: "StrongPass!2026",
+      confirmPassword: "StrongPass!2026",
+    }).success,
+    true
+  );
+
+  assert.equal(
+    createOrganizationSchema.safeParse({ name: "Acme Support" }).success,
+    true
+  );
+  assert.equal(
+    switchOrganizationSchema.safeParse({ organizationId: "not-a-uuid" }).success,
+    false
+  );
+  assert.equal(
+    acceptInvitationSchema.safeParse({ token: "inv_token_123456789012345" }).success,
+    true
+  );
+});
+
+test("Privilege escalation guard: only ADMIN can assign ADMIN role", () => {
+  assert.equal(
+    canAssignTargetRole({ actorRoleNames: ["ADMIN"], targetRoleName: "ADMIN" }),
+    true
+  );
+  assert.equal(
+    canAssignTargetRole({ actorRoleNames: ["MANAGER"], targetRoleName: "ADMIN" }),
+    false
+  );
+  assert.equal(
+    canAssignTargetRole({ actorRoleNames: ["MANAGER"], targetRoleName: "AGENT" }),
+    true
+  );
 });
 
 test("Secret encryption: AES-256-GCM roundtrips secrets with unique IVs and detects tampering", () => {
@@ -63,22 +279,37 @@ test("API Key hashing & Webhook HMAC-SHA256 signature verification", () => {
   assert.equal(verifyHmacSha256Signature(body, null, webhookSecret), false);
 });
 
-test("RBAC & Permissions: enforces permission checks, blocks Super Admin, prevents Admin self-lockout", () => {
+test("RBAC & Permissions: provisions 4 roles without SUPER_ADMIN and enforces privilege boundaries", () => {
+  assert.deepEqual([...SYSTEM_ROLE_NAMES], ["ADMIN", "MANAGER", "AGENT", "ANALYST"]);
   assert.equal(
-    hasPermission(["contacts.view", "contacts.create"], "contacts.create"),
-    true
-  );
-  assert.equal(
-    hasPermission(["contacts.view"], "contacts.delete"),
+    DEFAULT_ROLE_DEFINITIONS.some((r) => isDisallowedRoleName(r.name)),
     false
   );
 
+  const agentRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  const analystRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ANALYST")!;
+  const managerRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "MANAGER")!;
+  const adminRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+
+  assert.equal(hasPermission(analystRole.permissions, "reports.analytics.view"), true);
+  assert.equal(hasPermission(analystRole.permissions, "inbox.messages.send"), false);
+  assert.equal(hasPermission(agentRole.permissions, "inbox.messages.send"), true);
+  assert.equal(hasPermission(agentRole.permissions, "team.roles.manage"), false);
+  assert.equal(hasPermission(managerRole.permissions, "team.roles.manage"), false);
+  assert.equal(hasPermission(adminRole.permissions, "team.roles.manage"), true);
+  assert.equal(hasPermission(adminRole.permissions, "settings.workspace.manage"), true);
+
+  assert.equal(isAdminRoleName("ADMIN"), true);
+  assert.equal(isAdminRoleName("Admin"), true);
+  assert.equal(isAdminRoleName("MANAGER"), false);
+
+  assert.equal(isDisallowedRoleName("SUPER_ADMIN"), true);
   assert.equal(isDisallowedRoleName("Super Admin"), true);
   assert.equal(isDisallowedRoleName("super   admin"), true);
   assert.equal(isDisallowedRoleName("Support Lead"), false);
 
   assert.equal(
-    preventsSelfAdminLockout("Admin", [
+    preventsSelfAdminLockout("ADMIN", [
       "team.view",
       "team.roles.manage",
       "dashboard.overview.view",
@@ -86,10 +317,10 @@ test("RBAC & Permissions: enforces permission checks, blocks Super Admin, preven
     true
   );
   assert.equal(
-    preventsSelfAdminLockout("Admin", ["dashboard.overview.view"]),
+    preventsSelfAdminLockout("ADMIN", ["dashboard.overview.view"]),
     false
   );
-  assert.equal(preventsSelfAdminLockout("Agent", ["inbox.view"]), true);
+  assert.equal(preventsSelfAdminLockout("AGENT", ["inbox.view"]), true);
 });
 
 test("Contacts: E.164 normalization prevents formatting-based duplicate phones", () => {
@@ -111,7 +342,7 @@ test("Consent enforcement & Campaign recipient selection deduplicates phones and
     },
     {
       id: "c2",
-      normalizedPhoneNumber: "+14155550101", // Duplicate phone
+      normalizedPhoneNumber: "+14155550101",
       optInStatus: "opted_in" as const,
     },
     {
@@ -122,7 +353,7 @@ test("Consent enforcement & Campaign recipient selection deduplicates phones and
     {
       id: "c4",
       normalizedPhoneNumber: "+14155550103",
-      optInStatus: "pending" as const, // Imported without explicit consent
+      optInStatus: "pending" as const,
     },
     {
       id: "c5",
@@ -197,4 +428,944 @@ test("Rate limiter enforces sliding request cap", () => {
   const third = checkRateLimit(key, 2, 60_000);
   assert.equal(third.allowed, false);
   assert.ok(third.retryAfterSeconds >= 1);
+});
+
+test("Contacts schemas & DTO sanitization: validates inputs, phone/email, and strips internal Prisma columns", () => {
+  const validContact = createContactInputSchema.safeParse({
+    name: "Priya Nair",
+    countryCode: "+91",
+    phone: "9845012345",
+    email: "priya@acme.in",
+    company: "Acme Corp",
+    city: "Bengaluru",
+    country: "India",
+    tagsText: "VIP, Enterprise",
+    groupIds: [],
+    optInStatus: "opted_in",
+    optInSource: "Web Signup",
+    notes: "Key buyer",
+  });
+  assert.equal(validContact.success, true);
+
+  const invalidEmail = createContactInputSchema.safeParse({
+    name: "Priya Nair",
+    countryCode: "+91",
+    phone: "9845012345",
+    email: "not-an-email",
+    company: "",
+    city: "",
+    country: "",
+    tagsText: "",
+    groupIds: [],
+    optInStatus: "pending",
+    optInSource: "Manual",
+    notes: "",
+  });
+  assert.equal(invalidEmail.success, false);
+
+  assert.equal(
+    updateContactInputSchema.safeParse({
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      name: "Updated Name",
+      leadStatus: "qualified",
+    }).success,
+    true
+  );
+  assert.equal(
+    bulkDeleteContactsSchema.safeParse({ contactIds: ["bad-uuid"] }).success,
+    false
+  );
+  assert.equal(getContactsQuerySchema.safeParse({ page: 1, pageSize: 8 }).success, true);
+
+  const dto = mapPrismaContactToDto({
+    id: "550e8400-e29b-41d4-a716-446655440000",
+    organizationId: "org-secret-id",
+    firstName: "Priya",
+    lastName: "Nair",
+    fullName: "Priya Nair",
+    countryCode: "+91",
+    phoneNumber: "9845012345",
+    normalizedPhoneNumber: "+919845012345",
+    email: "priya@acme.in",
+    company: "Acme",
+    country: "India",
+    city: "Bengaluru",
+    source: "Manual",
+    status: "QUALIFIED",
+    lastInteractionAt: null,
+    createdById: "user-1",
+    createdAt: new Date("2026-12-01T10:00:00Z"),
+    updatedAt: new Date("2026-12-02T10:00:00Z"),
+    deletedAt: null,
+    tagAssignments: [],
+    groupMemberships: [],
+    consents: [],
+    notes: [],
+  });
+  assert.equal("organizationId" in dto, false);
+  assert.equal("deletedAt" in dto, false);
+  assert.equal(dto.leadStatus, "qualified");
+  assert.equal(dto.optInStatus, "pending");
+});
+
+test("Contacts search, filter, sort, and CSV import/export enforce limits and duplicate detection", () => {
+  const sampleContacts = [
+    {
+      id: "c1",
+      name: "Aarav Shah",
+      countryCode: "+91",
+      phone: "9820111222",
+      email: "aarav@alpha.io",
+      company: "Alpha",
+      city: "Mumbai",
+      country: "India",
+      tags: ["VIP"],
+      groupIds: ["g1"],
+      optInStatus: "opted_in" as const,
+      optInSource: "Web",
+      optInUpdatedAt: "2026-12-01",
+      leadStatus: "customer" as const,
+      createdAt: "2026-12-01",
+      lastInteractionAt: "2026-12-02",
+      notes: [],
+      activities: [],
+    },
+    {
+      id: "c2",
+      name: "Zoya Khan",
+      countryCode: "+44",
+      phone: "7700900111",
+      email: "zoya@beta.co.uk",
+      company: "Beta",
+      city: "London",
+      country: "United Kingdom",
+      tags: ["Trial"],
+      groupIds: [],
+      optInStatus: "pending" as const,
+      optInSource: "Import",
+      optInUpdatedAt: "2026-11-30",
+      leadStatus: "new" as const,
+      createdAt: "2026-11-30",
+      lastInteractionAt: "2026-11-30",
+      notes: [],
+      activities: [],
+    },
+  ];
+
+  const searched = filterAndSortContacts(
+    sampleContacts,
+    { search: "zoya@beta", optInFilter: "all", groupFilter: "all", tagFilter: "all" },
+    "name",
+    "asc"
+  );
+  assert.equal(searched.length, 1);
+  assert.equal(searched[0]?.id, "c2");
+
+  const filteredByGroup = filterAndSortContacts(
+    sampleContacts,
+    { search: "", optInFilter: "opted_in", groupFilter: "g1", tagFilter: "VIP" },
+    "name",
+    "asc"
+  );
+  assert.equal(filteredByGroup.length, 1);
+  assert.equal(filteredByGroup[0]?.id, "c1");
+
+  const csvRaw = `Full Name,Country Code,Phone,Email,Company,City,Country,Tags
+New User,+1,4155550199,new@test.io,TestCo,SF,US,Lead
+Dup Directory,+91,9820111222,dup@alpha.io,Alpha,Mumbai,India,VIP
+Dup Batch,+1,4155550199,dup2@test.io,TestCo,SF,US,Lead
+Bad Phone,+1,123,bad@test.io,TestCo,SF,US,Lead`;
+
+  const parsedCsv = parseCsvText(csvRaw);
+  assert.equal(parsedCsv.rows.length, 4);
+
+  const validated = validateCsvImportRows(
+    parsedCsv.rows,
+    {
+      name: "Full Name",
+      countryCode: "Country Code",
+      phone: "Phone",
+      email: "Email",
+      company: "Company",
+      city: "City",
+      country: "Country",
+      tags: "Tags",
+    },
+    sampleContacts
+  );
+  assert.equal(validated[0]?.status, "valid");
+  assert.equal(validated[1]?.status, "duplicate");
+  assert.equal(validated[2]?.status, "duplicate");
+  assert.equal(validated[3]?.status, "invalid");
+
+  // File size and row count limits
+  assert.equal(
+    validateImportPayloadLimits({ fileSizeBytes: MAX_CSV_IMPORT_BYTES + 1, rowCount: 1 }).valid,
+    false
+  );
+  assert.equal(
+    validateImportPayloadLimits({ fileSizeBytes: 1024, rowCount: MAX_CSV_IMPORT_ROWS + 1 }).valid,
+    false
+  );
+  assert.equal(
+    validateImportPayloadLimits({ fileSizeBytes: 1024, rowCount: 0 }).valid,
+    false
+  );
+  assert.equal(
+    importContactsInputSchema.safeParse({
+      fileName: "contacts.csv",
+      rows: [
+        { name: "New Lead", countryCode: "+1", phone: "4155550199", email: "new@lead.io" },
+      ],
+    }).success,
+    true
+  );
+
+  const exportedCsv = buildContactsCsv(sampleContacts);
+  assert.ok(exportedCsv.includes("Aarav Shah"));
+  assert.ok(exportedCsv.includes("zoya@beta.co.uk"));
+});
+
+test("Contact Groups schemas, RBAC boundaries, static & dynamic membership, and CSV export", () => {
+  const validGroup = createGroupInputSchema.safeParse({
+    name: "VIP Buyers",
+    description: "High-value WhatsApp opted-in accounts",
+    type: "static",
+    memberIds: ["550e8400-e29b-41d4-a716-446655440000"],
+  });
+  assert.equal(validGroup.success, true);
+
+  assert.equal(
+    updateGroupInputSchema.safeParse({
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      name: "VIP Buyers Updated",
+    }).success,
+    true
+  );
+  assert.equal(
+    addContactsToGroupSchema.safeParse({
+      groupId: "550e8400-e29b-41d4-a716-446655440000",
+      contactIds: ["660e8400-e29b-41d4-a716-446655440001"],
+    }).success,
+    true
+  );
+  assert.equal(
+    removeContactsFromGroupSchema.safeParse({
+      groupId: "550e8400-e29b-41d4-a716-446655440000",
+      contactIds: [],
+    }).success,
+    false
+  );
+
+  // RBAC permissions across ADMIN, MANAGER, AGENT, ANALYST for Contacts & Groups
+  const analyst = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ANALYST")!;
+  const agent = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  const manager = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "MANAGER")!;
+  const admin = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+
+  assert.equal(hasPermission(analyst.permissions, "contacts.view"), true);
+  assert.equal(hasPermission(analyst.permissions, "contacts.create"), false);
+  assert.equal(hasPermission(analyst.permissions, "contacts.delete"), false);
+  assert.equal(hasPermission(analyst.permissions, "groups.create"), false);
+
+  assert.equal(hasPermission(agent.permissions, "contacts.create"), true);
+  assert.equal(hasPermission(agent.permissions, "contacts.edit"), true);
+  assert.equal(hasPermission(agent.permissions, "contacts.delete"), false);
+  assert.equal(hasPermission(agent.permissions, "contacts.export"), false);
+  assert.equal(hasPermission(agent.permissions, "groups.view"), true);
+  assert.equal(hasPermission(agent.permissions, "groups.delete"), false);
+
+  assert.equal(hasPermission(manager.permissions, "contacts.import"), true);
+  assert.equal(hasPermission(manager.permissions, "contacts.delete"), true);
+  assert.equal(hasPermission(manager.permissions, "groups.create"), true);
+  assert.equal(hasPermission(admin.permissions, "groups.delete"), true);
+
+  // Membership evaluation (static & dynamic)
+  const contacts = [
+    {
+      id: "c1",
+      name: "Meera",
+      countryCode: "+91",
+      phone: "9845012345",
+      email: "meera@test.in",
+      company: "Karma",
+      city: "Chennai",
+      country: "India",
+      tags: ["VIP"],
+      groupIds: ["g-static"],
+      optInStatus: "opted_in" as const,
+      optInSource: "Web",
+      optInUpdatedAt: "2026-12-01",
+      leadStatus: "customer" as const,
+      createdAt: "2026-12-01",
+      lastInteractionAt: "2026-12-01",
+      notes: [],
+      activities: [],
+    },
+    {
+      id: "c2",
+      name: "Lucas",
+      countryCode: "+44",
+      phone: "7700900881",
+      email: "lucas@test.uk",
+      company: "Nordic",
+      city: "London",
+      country: "United Kingdom",
+      tags: ["Trial"],
+      groupIds: [],
+      optInStatus: "pending" as const,
+      optInSource: "Import",
+      optInUpdatedAt: "2026-12-01",
+      leadStatus: "new" as const,
+      createdAt: "2026-12-01",
+      lastInteractionAt: "2026-12-01",
+      notes: [],
+      activities: [],
+    },
+  ];
+  const staticGroup = {
+    id: "g-static",
+    name: "Manual VIPs",
+    description: "Static group",
+    color: "#16A36A",
+    type: "static" as const,
+    memberIds: ["c1"],
+    tags: ["VIP"],
+    createdBy: "Admin",
+    createdAt: "2026-12-01",
+    updatedAt: "2026-12-01",
+    growthPercent: 0,
+    activities: [],
+  };
+  const dynamicGroup = {
+    id: "g-dynamic",
+    name: "India Segment",
+    description: "Dynamic segment",
+    color: "#2563EB",
+    type: "dynamic" as const,
+    memberIds: [],
+    segment: {
+      combinator: "AND" as const,
+      conditions: [
+        {
+          id: "cond-1",
+          field: "country" as const,
+          operator: "equals" as const,
+          value: "India",
+        },
+      ],
+    },
+    tags: [],
+    createdBy: "Admin",
+    createdAt: "2026-12-01",
+    updatedAt: "2026-12-01",
+    growthPercent: 0,
+    activities: [],
+  };
+
+  assert.deepEqual(
+    resolveGroupMembers(staticGroup, contacts).map((m) => m.id),
+    ["c1"]
+  );
+  assert.deepEqual(
+    resolveGroupMembers(dynamicGroup, contacts).map((m) => m.id),
+    ["c1"]
+  );
+
+  const groupCsv = buildGroupsCsv([staticGroup, dynamicGroup], contacts);
+  assert.ok(groupCsv.includes("Manual VIPs"));
+  assert.ok(groupCsv.includes("India Segment"));
+});
+
+test("WhatsApp Cloud API Config: detects missing env credentials gracefully without crashing", () => {
+  const prevVersion = process.env.WHATSAPP_API_VERSION;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevSecret = process.env.WHATSAPP_APP_SECRET;
+  const prevVerify = process.env.WHATSAPP_VERIFY_TOKEN;
+  const prevPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+
+  try {
+    delete process.env.WHATSAPP_API_VERSION;
+    delete process.env.WHATSAPP_ACCESS_TOKEN;
+    delete process.env.WHATSAPP_APP_SECRET;
+    delete process.env.WHATSAPP_VERIFY_TOKEN;
+    delete process.env.WHATSAPP_PHONE_NUMBER_ID;
+
+    const status = getWhatsAppEnvStatus();
+    assert.equal(status.isConfigured, false);
+    assert.ok(status.missingVariables.includes("WHATSAPP_API_VERSION"));
+    assert.ok(status.missingVariables.includes("WHATSAPP_ACCESS_TOKEN"));
+    assert.ok(status.missingVariables.includes("WHATSAPP_APP_SECRET"));
+
+    assert.equal(isValidGraphApiVersion("v21.0"), true);
+    assert.equal(isValidGraphApiVersion("21.0"), false);
+    assert.equal(isValidGraphApiVersion(""), false);
+
+    assert.throws(
+      () => resolveGraphRuntimeConfig({}),
+      (err: unknown) =>
+        err instanceof MetaWhatsAppError &&
+        err.category === "NOT_CONFIGURED" &&
+        err.retryable === false
+    );
+  } finally {
+    if (prevVersion !== undefined) process.env.WHATSAPP_API_VERSION = prevVersion;
+    if (prevToken !== undefined) process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevSecret !== undefined) process.env.WHATSAPP_APP_SECRET = prevSecret;
+    if (prevVerify !== undefined) process.env.WHATSAPP_VERIFY_TOKEN = prevVerify;
+    if (prevPhoneId !== undefined) process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhoneId;
+  }
+});
+
+test("WhatsApp Cloud API Client: builds payloads, sends Bearer requests, retries transient 429, and stops on 400", async () => {
+  assert.deepEqual(
+    buildTextMessagePayload({
+      toNormalizedPhone: "+919876543210",
+      body: "Hello ConnectFlow",
+      replyToMetaMessageId: "wamid.reply.1",
+    }),
+    {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: "919876543210",
+      type: "text",
+      context: { message_id: "wamid.reply.1" },
+      text: { body: "Hello ConnectFlow", preview_url: false },
+    }
+  );
+
+  assert.deepEqual(
+    buildTemplateMessagePayload({
+      toNormalizedPhone: "+14155550199",
+      templateName: "order_confirmation",
+      languageCode: "en_US",
+      bodyParameters: ["Aarav", "#1042"],
+    }),
+    {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: "14155550199",
+      type: "template",
+      template: {
+        name: "order_confirmation",
+        language: { code: "en_US" },
+        components: [
+          {
+            type: "body",
+            parameters: [
+              { type: "text", text: "Aarav" },
+              { type: "text", text: "#1042" },
+            ],
+          },
+        ],
+      },
+    }
+  );
+
+  const mediaPayload = buildMediaMessagePayload({
+    toNormalizedPhone: "+919876543210",
+    mediaType: "document",
+    mediaUrl: "https://cdn.example.com/invoice.pdf",
+    filename: "invoice.pdf",
+    caption: "Your invoice",
+  });
+  assert.equal(mediaPayload.type, "document");
+  assert.equal(mediaPayload.to, "919876543210");
+
+  const locPayload = buildLocationMessagePayload({
+    toNormalizedPhone: "+919876543210",
+    location: { latitude: 12.9716, longitude: 77.5946, name: "Bengaluru HQ" },
+  });
+  assert.equal(locPayload.type, "location");
+
+  const originalFetch = globalThis.fetch;
+  try {
+    let attempts = 0;
+    let capturedAuthHeader = "";
+    let capturedUrl = "";
+
+    globalThis.fetch = (async (input, init) => {
+      attempts += 1;
+      capturedUrl = String(input);
+      const headers = new Headers(init?.headers);
+      capturedAuthHeader = headers.get("Authorization") ?? "";
+
+      if (attempts === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Rate limit hit",
+              type: "OAuthException",
+              code: 130429,
+            },
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          messaging_product: "whatsapp",
+          contacts: [{ input: "919876543210", wa_id: "919876543210" }],
+          messages: [{ id: "wamid.HBgMOTE5ODc2NTQzMjEwFQIAERgS" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    const client = new MetaWhatsAppClient({
+      baseUrl: "https://graph.facebook.com",
+      apiVersion: "v21.0",
+      accessToken: "EAA_test_token_123456789",
+      maxTransientRetries: 1,
+    });
+
+    const sent = await client.sendTextMessage({
+      phoneNumberId: "100200300400",
+      toNormalizedPhone: "+919876543210",
+      body: "Hi!",
+    });
+
+    assert.equal(attempts, 2, "Must retry transient 429 once before succeeding");
+    assert.equal(
+      capturedUrl,
+      "https://graph.facebook.com/v21.0/100200300400/messages"
+    );
+    assert.equal(capturedAuthHeader, "Bearer EAA_test_token_123456789");
+    assert.equal(sent.messages?.[0]?.id, "wamid.HBgMOTE5ODc2NTQzMjEwFQIAERgS");
+
+    // Non-retryable 400 error (outside 24h window 131047) should NOT retry
+    let permanentAttempts = 0;
+    globalThis.fetch = (async () => {
+      permanentAttempts += 1;
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "Re-engagement message",
+            type: "OAuthException",
+            code: 131047,
+          },
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        client.sendTextMessage({
+          phoneNumberId: "100200300400",
+          toNormalizedPhone: "+919876543210",
+          body: "Outside window",
+        }),
+      (err: unknown) =>
+        err instanceof MetaWhatsAppError &&
+        err.category === "VALIDATION" &&
+        err.retryable === false &&
+        err.metaCode === 131047
+    );
+    assert.equal(permanentAttempts, 1, "Permanent 400 must fail without retrying");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("WhatsApp Webhooks: verifies GET challenge, HMAC-SHA256 signatures, inbound mapping, and monotonic status", () => {
+  const prevVerify = process.env.WHATSAPP_VERIFY_TOKEN;
+  const prevSecret = process.env.WHATSAPP_APP_SECRET;
+
+  try {
+    process.env.WHATSAPP_VERIFY_TOKEN = "cf_verify_token_2026";
+    process.env.WHATSAPP_APP_SECRET = "meta_app_secret_xyz";
+
+    assert.equal(
+      verifyMetaWebhookChallenge({
+        mode: "subscribe",
+        token: "cf_verify_token_2026",
+        challenge: "99887766",
+      }),
+      "99887766"
+    );
+    assert.equal(
+      verifyMetaWebhookChallenge({
+        mode: "subscribe",
+        token: "wrong_token",
+        challenge: "99887766",
+      }),
+      null
+    );
+
+    const rawBody = JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [{ id: "waba_123" }],
+    });
+    const goodSig = `sha256=${createHmac("sha256", "meta_app_secret_xyz")
+      .update(rawBody)
+      .digest("hex")}`;
+
+    assert.equal(verifyMetaWebhookSignature(rawBody, goodSig), true);
+    assert.equal(
+      verifyMetaWebhookSignature(`${rawBody} `, goodSig),
+      false,
+      "Whitespace tampering must fail HMAC verification"
+    );
+    assert.equal(verifyMetaWebhookSignature(rawBody, null), false);
+
+    // Inbound mapper
+    const mappedText = mapInboundWebhookMessage({
+      id: "wamid.in.1",
+      from: "919876543210",
+      timestamp: "1764672000",
+      type: "text",
+      text: { body: "Interested in enterprise pricing" },
+    });
+    assert.equal(mappedText.type, "TEXT");
+    assert.equal(mappedText.content, "Interested in enterprise pricing");
+
+    const mappedLocation = mapInboundWebhookMessage({
+      id: "wamid.in.2",
+      from: "919876543210",
+      timestamp: "1764672005",
+      type: "location",
+      location: { latitude: 12.9716, longitude: 77.5946, name: "Office" },
+    });
+    assert.equal(mappedLocation.type, "LOCATION");
+    assert.ok(mappedLocation.content.includes("Office"));
+
+    // Status monotonic transitions
+    assert.equal(isValidMessageStatusTransition("QUEUED", "SENT"), true);
+    assert.equal(isValidMessageStatusTransition("SENT", "DELIVERED"), true);
+    assert.equal(isValidMessageStatusTransition("DELIVERED", "READ"), true);
+    assert.equal(isValidMessageStatusTransition("READ", "DELIVERED"), false);
+    assert.equal(isValidMessageStatusTransition("DELIVERED", "SENT"), false);
+    assert.equal(isValidMessageStatusTransition("READ", "FAILED"), false);
+
+    assert.equal(
+      parseProviderUnixTimestamp("1764672000")?.toISOString(),
+      "2025-12-02T10:40:00.000Z"
+    );
+    assert.deepEqual(splitCountryAndPhone("919876543210"), {
+      countryCode: "+91",
+      phone: "9876543210",
+      normalized: "+919876543210",
+    });
+  } finally {
+    if (prevVerify !== undefined) process.env.WHATSAPP_VERIFY_TOKEN = prevVerify;
+    else delete process.env.WHATSAPP_VERIFY_TOKEN;
+    if (prevSecret !== undefined) process.env.WHATSAPP_APP_SECRET = prevSecret;
+    else delete process.env.WHATSAPP_APP_SECRET;
+  }
+});
+
+test("WhatsApp Accounts, Messaging & Conversations: validates Zod inputs and RBAC boundaries", () => {
+  assert.equal(
+    createWhatsAppAccountSchema.safeParse({
+      portfolioId: "99887766",
+      wabaId: "1122334455",
+      businessName: "Acme Corp",
+      countryCode: "+91",
+      phoneNumber: "9876543210",
+      displayName: "Acme Support",
+      phoneNumberId: "5544332211",
+    }).success,
+    true
+  );
+
+  assert.equal(
+    sendTextMessageSchema.safeParse({
+      conversationId: "00000000-0000-4000-8000-000000000001",
+      text: "   ",
+    }).success,
+    false
+  );
+
+  assert.equal(
+    sendTemplateMessageSchema.safeParse({
+      conversationId: "00000000-0000-4000-8000-000000000001",
+      templateId: "not-a-uuid",
+    }).success,
+    false
+  );
+
+  assert.equal(
+    sendMediaMessageSchema.safeParse({
+      conversationId: "00000000-0000-4000-8000-000000000001",
+      mediaType: "IMAGE",
+      fileName: "banner.png",
+      mimeType: "image/png",
+      fileSize: 2048,
+      mediaUrl: "https://cdn.example.com/banner.png",
+    }).success,
+    true
+  );
+
+  assert.equal(
+    assignConversationSchema.safeParse({
+      conversationId: "00000000-0000-4000-8000-000000000001",
+      assignedToUserId: null,
+    }).success,
+    true
+  );
+
+  const analystRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ANALYST")!;
+  const agentRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  assert.equal(hasPermission(analystRole.permissions, "whatsapp.manage"), false);
+  assert.equal(hasPermission(agentRole.permissions, "inbox.messages.send"), true);
+  assert.equal(hasPermission(agentRole.permissions, "inbox.conversations.assign"), true);
+});
+
+test("Message Templates: validates categories, naming rules, sequential variables, limits, and buttons", () => {
+  // Valid UTILITY template with sequential variables & mixed buttons
+  const validResult = createTemplateSchema.safeParse({
+    name: "order_dispatch_v2",
+    category: "UTILITY",
+    language: "en_US",
+    headerType: "TEXT",
+    headerText: "Order Dispatched",
+    body: "Hi {{1}}, your order {{2}} has shipped cleanly.",
+    footer: "ConnectFlow Alerts",
+    buttons: [
+      { type: "QUICK_REPLY", label: "Track Order" },
+      { type: "URL", label: "Open Link", value: "https://example.com/track" },
+      { type: "PHONE_NUMBER", label: "Call Support", value: "+14155550199" },
+    ],
+    sampleValues: { "1": "Aarav", "2": "#CF-109" },
+  });
+  assert.equal(validResult.success, true);
+
+  // Invalid name characters
+  assert.equal(
+    createTemplateSchema.safeParse({
+      name: "Order Dispatch V2!",
+      category: "MARKETING",
+      language: "en_US",
+      body: "Hello {{1}}, check our seasonal offer today.",
+    }).success,
+    false
+  );
+
+  // Unsupported category
+  assert.equal(
+    createTemplateSchema.safeParse({
+      name: "valid_name_here",
+      category: "PROMOTIONAL",
+      language: "en_US",
+      body: "Hello there, valid length message text.",
+    }).success,
+    false
+  );
+
+  // Sequential variables: {{0}} disallowed, gap {{1}} + {{3}} disallowed
+  assert.notEqual(validateSequentialVariables("Code {{0}} is invalid"), null);
+  assert.notEqual(
+    validateSequentialVariables("Hi {{1}}, order {{3}} missing two"),
+    null
+  );
+  assert.equal(
+    validateSequentialVariables("Hi {{1}}, order {{2}} ready!"),
+    null
+  );
+  assert.deepEqual(extractTemplateVariables("Hi {{2}}, {{1}} and {{2}}"), [
+    "1",
+    "2",
+  ]);
+
+  assert.equal(
+    createTemplateSchema.safeParse({
+      name: "gap_var_test",
+      category: "AUTHENTICATION",
+      language: "en_US",
+      body: "Hello {{1}}, your OTP code is {{3}}.",
+    }).success,
+    false
+  );
+
+  // Character limits exceeded
+  assert.equal(
+    createTemplateSchema.safeParse({
+      name: "too_long_header",
+      category: "UTILITY",
+      language: "en_US",
+      headerType: "TEXT",
+      headerText: "x".repeat(61),
+      body: "Valid message body text here.",
+    }).success,
+    false
+  );
+
+  // Button constraints (max 3, URL validation, phone digits)
+  assert.notEqual(
+    validateTemplateButtons([
+      { id: "1", type: "url", label: "Bad URL", value: "ftp://invalid" },
+    ]),
+    null
+  );
+  assert.notEqual(
+    validateTemplateButtons([
+      { id: "1", type: "phone", label: "Short", value: "123" },
+    ]),
+    null
+  );
+
+  // Update schema rejects invalid UUID
+  assert.equal(
+    updateTemplateSchema.safeParse({ id: "not-a-uuid", body: "Updated valid body text" }).success,
+    false
+  );
+
+  // Pagination & filter query defaults
+  const query = getTemplatesQuerySchema.parse({});
+  assert.equal(query.page, 1);
+  assert.equal(query.pageSize, 10);
+  assert.equal(query.category, "ALL");
+  assert.equal(query.status, "ALL");
+});
+
+test("Message Templates: renders preview variables, maps Meta payloads, lifecycle statuses, and handles provider API & errors", async () => {
+  // Real-time preview substitution
+  const preview = renderManagedTemplateBody(
+    "Hi {{1}}, your package {{2}} arrives {{3}}.",
+    { "1": "Priya", "2": "#904" }
+  );
+  assert.equal(preview, "Hi Priya, your package #904 arrives {{3}}.");
+
+  // Meta payload builder + language & status mapping
+  assert.equal(mapMetaLanguageCode("English (US)"), "en_US");
+  assert.equal(mapMetaLanguageCode("en_IN"), "en_IN");
+
+  assert.equal(mapMetaTemplateStatusToPrisma("APPROVED"), "APPROVED");
+  assert.equal(mapMetaTemplateStatusToPrisma("REJECTED"), "REJECTED");
+  assert.equal(mapMetaTemplateStatusToPrisma("IN_APPEAL"), "PENDING");
+  assert.equal(mapMetaTemplateStatusToPrisma("PAUSED"), "PAUSED");
+  assert.equal(mapMetaTemplateStatusToPrisma("DISABLED"), "DISABLED");
+
+  const metaPayload = buildMetaTemplatePayload({
+    name: "payment_receipt_v1",
+    category: "UTILITY",
+    language: "English (US)",
+    headerType: "TEXT",
+    headerContent: "Payment Received",
+    body: "Thanks {{1}}, we received {{2}}.",
+    footer: "ConnectFlow Billing",
+    sampleValues: { "1": "Rohan", "2": "$49.00" },
+    buttons: [
+      { type: "URL", label: "View Invoice", value: "https://app.example.com/inv" },
+    ],
+  });
+
+  assert.equal(metaPayload.language, "en_US");
+  assert.equal(metaPayload.category, "UTILITY");
+  assert.equal(metaPayload.components.length, 4);
+  const bodyComp = metaPayload.components.find((c) => c.type === "BODY");
+  assert.deepEqual(bodyComp?.example?.body_text, [["Rohan", "$49.00"]]);
+
+  // Provider create / list / delete via mocked fetch
+  const calls: Array<{ url: string; method: string }> = [];
+  const originalFetch = globalThis.fetch;
+
+  try {
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push({ url, method });
+
+      if (method === "POST") {
+        return new Response(
+          JSON.stringify({ id: "meta_tpl_9001", status: "PENDING" }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (method === "GET") {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "meta_tpl_9001",
+                name: "payment_receipt_v1",
+                category: "UTILITY",
+                language: "en_US",
+                status: "REJECTED",
+                rejected_reason: "VARIABLE_MISSING_SAMPLE",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (method === "DELETE") {
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    const client = new MetaWhatsAppClient({
+      baseUrl: "https://graph.facebook.com",
+      apiVersion: "v21.0",
+      accessToken: "EAA_test_token_templates",
+      maxTransientRetries: 0,
+    });
+
+    const created = await client.createMessageTemplate("1234567890", metaPayload);
+    assert.equal(created.id, "meta_tpl_9001");
+    assert.equal(created.status, "PENDING");
+
+    const listed = await client.listMessageTemplates("1234567890", "payment_receipt_v1");
+    assert.equal(listed.data?.[0]?.status, "REJECTED");
+    assert.equal(listed.data?.[0]?.rejected_reason, "VARIABLE_MISSING_SAMPLE");
+
+    const deleted = await client.deleteMessageTemplate("1234567890", {
+      name: "payment_receipt_v1",
+      hsmId: "meta_tpl_9001",
+    });
+    assert.equal(deleted.success, true);
+
+    assert.equal(calls[0].method, "POST");
+    assert.ok(calls[0].url.endsWith("/v21.0/1234567890/message_templates"));
+    assert.equal(calls[1].method, "GET");
+    assert.ok(calls[1].url.includes("name=payment_receipt_v1"));
+    assert.equal(calls[2].method, "DELETE");
+    assert.ok(calls[2].url.includes("hsm_id=meta_tpl_9001"));
+
+    // Provider validation error (HTTP 400 duplicate/invalid template) surfaces MetaWhatsAppError
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            message: "Invalid template parameter name",
+            type: "OAuthException",
+            code: 100,
+            error_subcode: 2388023,
+          },
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
+      )) as typeof fetch;
+
+    await assert.rejects(
+      () => client.createMessageTemplate("1234567890", metaPayload),
+      (err: unknown) =>
+        err instanceof MetaWhatsAppError &&
+        err.category === "VALIDATION" &&
+        err.metaCode === 100 &&
+        err.retryable === false
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // RBAC permissions enforcement for templates
+  const analystRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ANALYST")!;
+  const agentRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  const managerRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "MANAGER")!;
+  const adminRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+
+  assert.equal(hasPermission(analystRole.permissions, "templates.view"), true);
+  assert.equal(hasPermission(analystRole.permissions, "templates.create"), false);
+  assert.equal(hasPermission(agentRole.permissions, "templates.view"), true);
+  assert.equal(hasPermission(agentRole.permissions, "templates.edit"), false);
+  assert.equal(hasPermission(agentRole.permissions, "templates.approval.manage"), false);
+  assert.equal(hasPermission(managerRole.permissions, "templates.create"), true);
+  assert.equal(hasPermission(managerRole.permissions, "templates.approval.manage"), true);
+  assert.equal(hasPermission(adminRole.permissions, "templates.delete"), true);
 });

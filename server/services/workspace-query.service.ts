@@ -142,7 +142,12 @@ export async function loadConversationsForOrg(
     where: { organizationId },
     orderBy: [{ lastMessageAt: "desc" }, { updatedAt: "desc" }],
     include: {
-      assignedTo: { select: { name: true } },
+      assignedTo: { select: { id: true, name: true } },
+      labels: { orderBy: { createdAt: "asc" } },
+      internalNotes: {
+        orderBy: { createdAt: "desc" },
+        include: { author: { select: { name: true } } },
+      },
       messages: {
         orderBy: { createdAt: "asc" },
         include: {
@@ -157,47 +162,72 @@ export async function loadConversationsForOrg(
   return rows.map((conv) => ({
     id: conv.id,
     contactId: conv.contactId,
+    whatsappAccountId: conv.whatsappAccountId,
+    assignedToId: conv.assignedToId,
     status: conv.status.toLowerCase() as Conversation["status"],
     priority: conv.priority.toLowerCase() as Conversation["priority"],
     assignedTo: conv.assignedTo?.name ?? null,
     unreadCount: conv.unreadCount,
     isOnline: false,
-    lastSeenLabel: conv.lastMessageAt
-      ? formatDisplayDateTime(conv.lastMessageAt)
-      : "No messages yet",
+    lastSeenLabel: conv.lastIncomingMessageAt
+      ? formatDisplayDateTime(conv.lastIncomingMessageAt)
+      : conv.lastMessageAt
+        ? formatDisplayDateTime(conv.lastMessageAt)
+        : "No inbound messages yet",
     lastCustomerMessageAt: (
-      conv.lastIncomingMessageAt ?? conv.createdAt
+      conv.lastIncomingMessageAt ?? new Date(0)
     ).toISOString(),
+    serviceWindowExpiresAt: conv.serviceWindowExpiresAt
+      ? conv.serviceWindowExpiresAt.toISOString()
+      : null,
     lastMessagePreview: conv.lastMessagePreview ?? "",
     lastMessageTimeLabel: conv.lastMessageAt
       ? formatDisplayDateTime(conv.lastMessageAt)
       : "",
+    labels: conv.labels.map((l) => ({
+      id: l.id,
+      label: l.label,
+      color: l.color,
+    })),
+    internalNotes: conv.internalNotes.map((n) => ({
+      id: n.id,
+      authorId: n.authorId,
+      authorName: n.author?.name ?? "System",
+      content: n.content,
+      createdAt: formatDisplayDateTime(n.createdAt),
+    })),
     messages: conv.messages.map((m) => ({
       id: m.id,
       conversationId: conv.id,
       direction: m.direction === "INBOUND" ? "inbound" : "outbound",
+      messageType: m.type.toLowerCase() as NonNullable<
+        Conversation["messages"][number]["messageType"]
+      >,
       senderName: m.direction === "INBOUND" ? "Contact" : "Workspace Agent",
       text: m.content,
       timestamp: formatDisplayDateTime(m.createdAt),
       dateLabel: formatShortDate(m.createdAt),
-      status:
-        m.status === "READ"
-          ? "read"
-          : m.status === "DELIVERED"
-            ? "delivered"
-            : "sent",
+      status: m.status.toLowerCase() as NonNullable<
+        Conversation["messages"][number]["status"]
+      >,
+      metaMessageId: m.metaMessageId,
+      errorCode: m.errorCode,
+      errorMessage: m.errorMessage,
       templateName: m.template?.name,
       attachment: m.attachments[0]
         ? {
             type:
               m.attachments[0].mediaType === "IMAGE"
                 ? "image"
-                : m.attachments[0].mediaType === "AUDIO"
-                  ? "audio"
-                  : "document",
+                : m.attachments[0].mediaType === "VIDEO"
+                  ? "video"
+                  : m.attachments[0].mediaType === "AUDIO"
+                    ? "audio"
+                    : "document",
             fileName: m.attachments[0].fileName,
             fileSize: `${Math.max(1, Math.round(Number(m.attachments[0].fileSize) / 1024))} KB`,
             caption: m.attachments[0].caption ?? undefined,
+            mediaUrl: m.attachments[0].storageKey,
           }
         : undefined,
       replyTo: m.replyTo
@@ -217,7 +247,7 @@ export async function loadTemplatesForOrg(
   const rows = await prisma.messageTemplate.findMany({
     where: { organizationId },
     orderBy: { updatedAt: "desc" },
-    include: { variables: true },
+    include: { variables: true, analytics: true },
   });
 
   return rows.map((t) => ({
@@ -234,22 +264,44 @@ export async function loadTemplatesForOrg(
     headerText: t.headerContent ?? undefined,
     body: t.body,
     footer: t.footer ?? undefined,
-    variables: t.variables.map((v) => v.key),
+    variables: t.variables.map((v) => v.key.replace(/[{}]/g, "")),
     estimatedCostPerMessageUsd: Number(t.estimatedCostPerMessage),
     status: (t.status.charAt(0) +
       t.status.slice(1).toLowerCase()) as ManagedTemplate["status"],
+    metaTemplateId: t.metaTemplateId,
+    whatsappAccountId: t.whatsappAccountId,
+    rejectionReason: t.rejectionReason,
     createdAt: formatShortDate(t.createdAt),
     updatedAt: formatShortDate(t.updatedAt),
-    approvalNote: t.rejectionReason ?? "",
+    approvalNote:
+      t.rejectionReason ??
+      (t.metaTemplateId
+        ? `Synced with Meta Cloud API (ID: ${t.metaTemplateId})`
+        : t.status === "DRAFT"
+          ? "Local draft — submit to Meta Cloud API when ready."
+          : ""),
     sampleValues: Object.fromEntries(
-      t.variables.map((v) => [v.key, v.sampleValue ?? ""])
+      t.variables.map((v) => [v.key.replace(/[{}]/g, ""), v.sampleValue ?? ""])
     ),
     buttons: Array.isArray(t.buttons)
-      ? (t.buttons as unknown as ManagedTemplate["buttons"])
+      ? (t.buttons as Array<Record<string, unknown>>).map((b, idx) => {
+          const rawType = String(b.type ?? "quick_reply").toLowerCase();
+          return {
+            id: typeof b.id === "string" && b.id ? b.id : `btn-${idx + 1}`,
+            type:
+              rawType === "url"
+                ? ("url" as const)
+                : rawType === "phone" || rawType === "phone_number"
+                  ? ("phone" as const)
+                  : ("quick_reply" as const),
+            label: typeof b.label === "string" ? b.label : "Button",
+            value: typeof b.value === "string" ? b.value : undefined,
+          };
+        })
       : [],
-    sentCount: 0,
-    deliveredCount: 0,
-    readCount: 0,
+    sentCount: t.analytics.reduce((sum, a) => sum + a.sentCount, 0),
+    deliveredCount: t.analytics.reduce((sum, a) => sum + a.deliveredCount, 0),
+    readCount: t.analytics.reduce((sum, a) => sum + a.readCount, 0),
   }));
 }
 
@@ -270,10 +322,18 @@ export async function loadCampaignsForOrg(
   });
 
   return rows.map((c) => {
-    const sent = c.recipients.filter((r) => r.sentAt !== null).length;
-    const delivered = c.recipients.filter((r) => r.deliveredAt !== null).length;
-    const read = c.recipients.filter((r) => r.readAt !== null).length;
-    const failed = c.recipients.filter((r) => r.status === "FAILED").length;
+    const sent =
+      c.analytics?.sentCount ??
+      c.recipients.filter((r) => r.sentAt !== null).length;
+    const delivered =
+      c.analytics?.deliveredCount ??
+      c.recipients.filter((r) => r.deliveredAt !== null).length;
+    const read =
+      c.analytics?.readCount ??
+      c.recipients.filter((r) => r.readAt !== null).length;
+    const failed =
+      c.analytics?.failedCount ??
+      c.recipients.filter((r) => r.status === "FAILED").length;
 
     return {
       id: c.id,
@@ -282,16 +342,25 @@ export async function loadCampaignsForOrg(
       category: (c.category.charAt(0) +
         c.category.slice(1).toLowerCase()) as Campaign["category"],
       internalNotes: c.internalNotes ?? "",
+      whatsappAccountId: c.whatsappAccountId,
       audienceLabel:
         c.audienceSummary ?? `${c.recipients.length} recipient(s)`,
-      selectedContactIds: c.recipients.map((r) => r.contactId),
+      selectedContactIds:
+        c.selectedContactIds.length > 0
+          ? c.selectedContactIds
+          : c.recipients.map((r) => r.contactId),
       selectedGroupIds: c.selectedGroupIds,
       templateId: c.templateId ?? "",
       variableMappings: Object.fromEntries(
         c.variableMappings.map((vm) => [vm.variableKey, vm.sourceField])
       ),
+      variableFallbacks: Object.fromEntries(
+        c.variableMappings
+          .filter((vm) => vm.defaultValue)
+          .map((vm) => [vm.variableKey, vm.defaultValue ?? ""])
+      ),
       totalTargeted: c.analytics?.totalTargeted ?? c.recipients.length,
-      eligibleCount: c.recipients.length,
+      eligibleCount: c.analytics?.totalTargeted ?? c.recipients.length,
       excludedOptOutCount: 0,
       invalidPhoneCount: 0,
       sent,
@@ -307,14 +376,18 @@ export async function loadCampaignsForOrg(
       timezone: c.timezone,
       createdAt: formatShortDate(c.createdAt),
       recipients: c.recipients.map((r) => ({
+        id: r.id,
         contactId: r.contactId,
         name: r.contact.fullName,
         phone: r.phoneNumber,
+        attemptCount: r.attemptCount,
+        metaMessageId: r.metaMessageId,
+        errorCode: r.errorCode,
         status: (r.status.charAt(0) +
           r.status.slice(1).toLowerCase()) as Campaign["recipients"][number]["status"],
         failureReason: r.errorMessage ?? undefined,
         updatedAt: formatDisplayDateTime(
-          r.readAt ?? r.deliveredAt ?? r.sentAt ?? r.failedAt ?? c.createdAt
+          r.readAt ?? r.deliveredAt ?? r.sentAt ?? r.failedAt ?? r.skippedAt ?? c.createdAt
         ),
       })),
       activities: c.events.map((ev) => ({
@@ -495,6 +568,7 @@ export async function loadTeamAndRolesForOrg(
       const assignedRole = m.userRoles[0]?.role;
       return {
         id: m.id,
+        userId: m.userId,
         name: m.user.name,
         email: m.user.email,
         roleId: assignedRole?.id ?? "",

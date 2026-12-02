@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { FormModal } from "@/components/shared/form-modal";
@@ -9,6 +9,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import type { ActionResult } from "@/types/api";
 import { contactFormSchema, type ContactFormValues } from "../schemas/contact.schema";
 import { normalizeDigits } from "../services/contact.client.service";
 import type { Contact, ContactGroup } from "@/types/crm";
@@ -19,7 +20,9 @@ interface ContactFormModalProps {
   editingContact?: Contact | null;
   existingContacts: readonly Contact[];
   groups: readonly ContactGroup[];
-  onSubmitContact: (values: ContactFormValues) => void;
+  onSubmitContact: (
+    values: ContactFormValues
+  ) => Promise<ActionResult<{ id: string }>>;
 }
 
 export function ContactFormModal({
@@ -30,6 +33,7 @@ export function ContactFormModal({
   groups,
   onSubmitContact,
 }: ContactFormModalProps) {
+  const [serverError, setServerError] = useState<string | null>(null);
   const {
     register,
     control,
@@ -37,7 +41,7 @@ export function ContactFormModal({
     reset,
     setValue,
     setError,
-    formState: { errors },
+    formState: { errors, isSubmitting },
   } = useForm<ContactFormValues>({
     resolver: zodResolver(contactFormSchema),
     defaultValues: {
@@ -101,7 +105,8 @@ export function ContactFormModal({
     setValue("groupIds", next);
   }
 
-  function onValidSubmit(values: ContactFormValues) {
+  async function onValidSubmit(values: ContactFormValues) {
+    setServerError(null);
     const normalized = normalizeDigits(`${values.countryCode}${values.phone}`);
     const duplicate = existingContacts.find(
       (c) =>
@@ -116,14 +121,21 @@ export function ContactFormModal({
       return;
     }
 
-    onSubmitContact(values);
+    const res = await onSubmitContact(values);
+    if (!res.success) {
+      setServerError(res.error ?? "Could not save contact.");
+      return;
+    }
     onOpenChange(false);
   }
 
   return (
     <FormModal
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(next) => {
+        if (next) setServerError(null);
+        onOpenChange(next);
+      }}
       title={editingContact ? "Edit Contact" : "Add Contact"}
       description={
         editingContact
@@ -133,6 +145,11 @@ export function ContactFormModal({
       maxWidthClass="max-w-2xl"
     >
       <form onSubmit={handleSubmit(onValidSubmit)} className="space-y-4">
+        {serverError ? (
+          <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+            {serverError}
+          </div>
+        ) : null}
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <div className="space-y-1 sm:col-span-2">
             <label htmlFor="contact-name" className="text-xs font-medium text-foreground">
@@ -306,12 +323,17 @@ export function ContactFormModal({
             type="button"
             variant="outline"
             size="sm"
+            disabled={isSubmitting}
             onClick={() => onOpenChange(false)}
           >
             Cancel
           </Button>
-          <Button type="submit" size="sm">
-            {editingContact ? "Save Changes" : "Add Contact"}
+          <Button type="submit" size="sm" disabled={isSubmitting}>
+            {isSubmitting
+              ? "Saving..."
+              : editingContact
+                ? "Save Changes"
+                : "Add Contact"}
           </Button>
         </div>
       </form>

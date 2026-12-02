@@ -211,3 +211,4 @@ export async function revokeUserSessionById(sessionId: string) {
     data: { revokedAt: new Date() },
   });
 }
+

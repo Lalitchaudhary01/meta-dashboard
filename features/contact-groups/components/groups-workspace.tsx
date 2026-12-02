@@ -11,6 +11,7 @@ import {
   Layers,
   LayoutGrid,
   List,
+  Loader2,
   Plus,
   Sparkles,
   Trash2,
@@ -25,21 +26,30 @@ import { EmptyState } from "@/components/shared/empty-state";
 import { FilterDropdown } from "@/components/shared/filter-dropdown";
 import { FormModal } from "@/components/shared/form-modal";
 import { PageHeader } from "@/components/shared/page-header";
+import { Pagination } from "@/components/shared/pagination";
 import { SearchInput } from "@/components/shared/search-input";
 import { StatsCard } from "@/components/shared/stats-card";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { crmActions, useCrmState } from "@/lib/crm-store";
+import { normalizeDigits } from "@/features/contacts";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { useCrmState } from "@/lib/crm-store";
+import { cn, formatNumber, triggerCsvDownload } from "@/lib/utils";
 import { useToast } from "@/providers/toast-provider";
-import { triggerCsvDownload } from "@/lib/utils";
+import { createContactGroupAction } from "../actions/create-group.action";
+import { deleteContactGroupAction } from "../actions/delete-group.action";
+import { updateContactGroupAction } from "../actions/update-group.action";
+import { useGroupsQuery } from "../hooks/use-groups-query";
 import {
   buildGroupsCsv,
   resolveGroupMembers,
 } from "../services/group.client.service";
-import { cn, formatNumber } from "@/lib/utils";
+import type { PaginatedGroupsResult } from "../types/group.types";
 import type { ContactGroup, GroupType } from "@/types/crm";
+
+const PAGE_SIZE = 10;
 
 export function GroupsWorkspace() {
   const router = useRouter();
@@ -47,45 +57,72 @@ export function GroupsWorkspace() {
   const { toast } = useToast();
 
   const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 250);
   const [typeFilter, setTypeFilter] = useState<"all" | GroupType>("all");
+  const [page, setPage] = useState(1);
   const [viewMode, setViewMode] = useState<"table" | "cards">("table");
   const [formOpen, setFormOpen] = useState(false);
   const [editingGroup, setEditingGroup] = useState<ContactGroup | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ContactGroup | null>(null);
   const [importGroupOpen, setImportGroupOpen] = useState(false);
   const [importGroupName, setImportGroupName] = useState("");
+  const [importPhonesText, setImportPhonesText] = useState("");
+  const [mutating, setMutating] = useState(false);
+
+  const initialBootstrapGroups = useMemo<PaginatedGroupsResult>(() => {
+    const uniqueIds = new Set<string>();
+    groups.forEach((g) => g.memberIds.forEach((id) => uniqueIds.add(id)));
+    return {
+      items: groups.slice(0, PAGE_SIZE).map((g) => ({
+        ...g,
+        memberCount: g.memberIds.length,
+      })),
+      total: groups.length,
+      page: 1,
+      pageSize: PAGE_SIZE,
+      totalPages: Math.max(1, Math.ceil(groups.length / PAGE_SIZE)),
+      stats: {
+        totalGroups: groups.length,
+        staticCount: groups.filter((g) => g.type === "static").length,
+        dynamicCount: groups.filter((g) => g.type === "dynamic").length,
+        totalUniqueMembers: uniqueIds.size,
+      },
+    };
+  }, [groups]);
+
+  const {
+    data: pagedResult,
+    loading: queryLoading,
+    error: queryError,
+    refetch,
+  } = useGroupsQuery(initialBootstrapGroups, {
+    page,
+    pageSize: PAGE_SIZE,
+    search: debouncedSearch,
+    type: typeFilter,
+  });
 
   const enrichedGroups = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return groups
-      .map((group) => ({
+    return pagedResult.items.map((group) => {
+      const resolved = resolveGroupMembers(group, contacts);
+      const count =
+        group.type === "dynamic"
+          ? resolved.length
+          : Math.max(group.memberCount ?? 0, resolved.length);
+      return {
         group,
-        members: resolveGroupMembers(group, contacts),
-      }))
-      .filter(({ group }) => {
-        if (typeFilter !== "all" && group.type !== typeFilter) return false;
-        if (!q) return true;
-        return (
-          group.name.toLowerCase().includes(q) ||
-          group.description.toLowerCase().includes(q)
-        );
-      });
-  }, [groups, contacts, search, typeFilter]);
-
-  const kpis = useMemo(() => {
-    const staticGroups = groups.filter((g) => g.type === "static");
-    const dynamicGroups = groups.filter((g) => g.type === "dynamic");
-    const uniqueMemberIds = new Set<string>();
-    groups.forEach((g) => {
-      resolveGroupMembers(g, contacts).forEach((m) => uniqueMemberIds.add(m.id));
+        members: resolved,
+        memberCount: count,
+      };
     });
-    return {
-      totalGroups: groups.length,
-      totalMembers: uniqueMemberIds.size,
-      staticCount: staticGroups.length,
-      dynamicCount: dynamicGroups.length,
-    };
-  }, [groups, contacts]);
+  }, [pagedResult.items, contacts]);
+
+  const kpis = pagedResult.stats;
+
+  const refreshAll = async () => {
+    await refetch();
+    router.refresh();
+  };
 
   const columns: DataTableColumn<(typeof enrichedGroups)[number]>[] = [
     {
@@ -111,9 +148,9 @@ export function GroupsWorkspace() {
       id: "members",
       header: "Members",
       align: "right",
-      render: ({ members }) => (
+      render: ({ memberCount }) => (
         <span className="font-medium text-foreground tabular-nums">
-          {formatNumber(members.length)}
+          {formatNumber(memberCount)}
         </span>
       ),
     },
@@ -203,10 +240,10 @@ export function GroupsWorkspace() {
   function handleExportGroups() {
     triggerCsvDownload(
       "connectflow-groups.csv",
-      buildGroupsCsv(groups, contacts)
+      buildGroupsCsv(pagedResult.items, contacts)
     );
     toast({
-      title: `Exported ${groups.length} group(s)`,
+      title: `Exported ${pagedResult.items.length} group(s)`,
       description: "Saved as connectflow-groups.csv.",
       tone: "success",
     });
@@ -262,8 +299,8 @@ export function GroupsWorkspace() {
         />
         <StatsCard
           label="Total Group Members"
-          value={kpis.totalMembers}
-          helperText="Unique contacts segmented"
+          value={kpis.totalUniqueMembers}
+          helperText="Unique contacts in static groups"
           icon={Users}
           tone="success"
         />
@@ -282,6 +319,12 @@ export function GroupsWorkspace() {
         />
       </div>
 
+      {queryError ? (
+        <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">
+          {queryError}
+        </div>
+      ) : null}
+
       {/* Table / Card Container */}
       <Card>
         <DataTableToolbar
@@ -289,7 +332,10 @@ export function GroupsWorkspace() {
             <>
               <SearchInput
                 value={search}
-                onChange={setSearch}
+                onChange={(val) => {
+                  setSearch(val);
+                  setPage(1);
+                }}
                 placeholder="Search groups or descriptions..."
                 ariaLabel="Search groups"
                 className="w-full sm:w-64"
@@ -297,7 +343,10 @@ export function GroupsWorkspace() {
               <FilterDropdown
                 label="Type"
                 value={typeFilter}
-                onChange={(v) => setTypeFilter(v as "all" | GroupType)}
+                onChange={(v) => {
+                  setTypeFilter(v as "all" | GroupType);
+                  setPage(1);
+                }}
                 options={[
                   { value: "all", label: "All Types" },
                   { value: "static", label: "Static Group" },
@@ -307,35 +356,43 @@ export function GroupsWorkspace() {
             </>
           }
           right={
-            <div className="inline-flex rounded-md border border-border bg-background p-0.5">
-              <button
-                type="button"
-                onClick={() => setViewMode("table")}
-                aria-label="Table view"
-                className={cn(
-                  "inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium cursor-pointer",
-                  viewMode === "table"
-                    ? "bg-card text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                <List className="h-3.5 w-3.5" />
-                <span>Table</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("cards")}
-                aria-label="Card view"
-                className={cn(
-                  "inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium cursor-pointer",
-                  viewMode === "cards"
-                    ? "bg-card text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                <span>Cards</span>
-              </button>
+            <div className="flex items-center gap-2">
+              {queryLoading ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Syncing
+                </span>
+              ) : null}
+              <div className="inline-flex rounded-md border border-border bg-background p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setViewMode("table")}
+                  aria-label="Table view"
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium cursor-pointer",
+                    viewMode === "table"
+                      ? "bg-card text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  <List className="h-3.5 w-3.5" />
+                  <span>Table</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("cards")}
+                  aria-label="Card view"
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium cursor-pointer",
+                    viewMode === "cards"
+                      ? "bg-card text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                  <span>Cards</span>
+                </button>
+              </div>
             </div>
           }
         />
@@ -360,7 +417,7 @@ export function GroupsWorkspace() {
           />
         ) : (
           <div className="grid grid-cols-1 gap-3 p-4 pt-1 md:grid-cols-2 lg:grid-cols-3">
-            {enrichedGroups.map(({ group, members }) => (
+            {enrichedGroups.map(({ group, memberCount }) => (
               <Card
                 key={group.id}
                 onClick={() => router.push(`/dashboard/groups/${group.id}`)}
@@ -389,7 +446,7 @@ export function GroupsWorkspace() {
 
                   <div className="flex items-center justify-between border-t border-border pt-2.5 text-xs">
                     <span className="font-medium text-foreground tabular-nums">
-                      {formatNumber(members.length)} members
+                      {formatNumber(memberCount)} members
                     </span>
                     <span className="text-[11px] text-tertiary">
                       Updated {group.updatedAt}
@@ -400,6 +457,13 @@ export function GroupsWorkspace() {
             ))}
           </div>
         )}
+
+        <Pagination
+          page={pagedResult.page}
+          pageSize={PAGE_SIZE}
+          totalItems={pagedResult.total}
+          onPageChange={setPage}
+        />
       </Card>
 
       {/* Create / Edit Group Modal */}
@@ -408,16 +472,25 @@ export function GroupsWorkspace() {
         onOpenChange={setFormOpen}
         editingGroup={editingGroup}
         contacts={contacts}
-        onSaveGroup={(payload) => {
+        onSaveGroup={async (payload) => {
           if (editingGroup) {
-            crmActions.updateGroup(editingGroup.id, payload);
-            toast({
-              title: "Group updated",
-              description: `"${payload.name}" saved.`,
-              tone: "success",
+            const res = await updateContactGroupAction({
+              id: editingGroup.id,
+              ...payload,
             });
-          } else {
-            crmActions.createGroup(payload);
+            if (res.success) {
+              toast({
+                title: "Group updated",
+                description: `"${payload.name}" saved.`,
+                tone: "success",
+              });
+              await refreshAll();
+            }
+            return res;
+          }
+
+          const res = await createContactGroupAction(payload);
+          if (res.success) {
             toast({
               title:
                 payload.type === "dynamic"
@@ -426,41 +499,65 @@ export function GroupsWorkspace() {
               description: `"${payload.name}" is ready for campaigns.`,
               tone: "success",
             });
+            await refreshAll();
           }
+          return res;
         }}
       />
 
-      {/* Import Group Modal */}
+      {/* Match Phone List into Group Modal */}
       <FormModal
         open={importGroupOpen}
         onOpenChange={setImportGroupOpen}
-        title="Import Group from CSV"
-        description="Create a new static group seeded from matched directory contacts (demo flow)."
+        title="Create Group from Phone Numbers"
+        description="Paste or upload phone numbers to match against your organization contact directory."
         maxWidthClass="max-w-md"
       >
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
-            if (!importGroupName.trim()) return;
-            const optedInIds = contacts
-              .filter((c) => c.optInStatus === "opted_in")
-              .slice(0, 4)
+            if (!importGroupName.trim() || mutating) return;
+            const phoneDigits = importPhonesText
+              .split(/[\n,;]+/)
+              .map((p) => normalizeDigits(p))
+              .filter((p) => p.length >= 7);
+            const matchedIds = contacts
+              .filter((c) =>
+                phoneDigits.includes(normalizeDigits(`${c.countryCode}${c.phone}`))
+              )
               .map((c) => c.id);
-            const created = crmActions.createGroup({
-              name: importGroupName.trim(),
-              description: "Static audience created via CSV group import.",
-              color: "#16A36A",
-              type: "static",
-              memberIds: optedInIds,
-              tags: ["Imported"],
-            });
-            setImportGroupName("");
-            setImportGroupOpen(false);
-            toast({
-              title: "Group imported",
-              description: `Created "${created.name}" with ${optedInIds.length} matched members.`,
-              tone: "success",
-            });
+
+            setMutating(true);
+            try {
+              const res = await createContactGroupAction({
+                name: importGroupName.trim(),
+                description:
+                  "Static audience created by matching directory phone numbers.",
+                color: "#16A36A",
+                type: "static",
+                memberIds: matchedIds,
+                tags: ["Imported"],
+              });
+              if (!res.success) {
+                toast({
+                  title: "Could not create group",
+                  description: res.error ?? "Validation or permission error.",
+                  tone: "danger",
+                });
+                return;
+              }
+              setImportGroupName("");
+              setImportPhonesText("");
+              setImportGroupOpen(false);
+              toast({
+                title: "Group created",
+                description: `Created "${importGroupName.trim()}" with ${matchedIds.length} matched directory contact(s).`,
+                tone: "success",
+              });
+              await refreshAll();
+            } finally {
+              setMutating(false);
+            }
           }}
           className="space-y-4"
         >
@@ -471,9 +568,23 @@ export function GroupsWorkspace() {
             <Input
               id="imp-group-name"
               autoFocus
+              required
               value={importGroupName}
               onChange={(e) => setImportGroupName(e.target.value)}
-              placeholder="e.g. Holiday Promo Import"
+              placeholder="e.g. Holiday Promo Segment"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="imp-group-phones" className="text-xs font-medium text-foreground">
+              Phone Numbers (one per line or comma-separated)
+            </label>
+            <textarea
+              id="imp-group-phones"
+              rows={4}
+              value={importPhonesText}
+              onChange={(e) => setImportPhonesText(e.target.value)}
+              placeholder="+14155550101&#10;+919845012345"
+              className="w-full rounded-md border border-input bg-background px-3 py-2 text-xs font-mono text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
           </div>
           <div className="flex justify-end gap-2">
@@ -481,12 +592,17 @@ export function GroupsWorkspace() {
               type="button"
               variant="outline"
               size="sm"
+              disabled={mutating}
               onClick={() => setImportGroupOpen(false)}
             >
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={!importGroupName.trim()}>
-              Import Group
+            <Button
+              type="submit"
+              size="sm"
+              disabled={!importGroupName.trim() || mutating}
+            >
+              {mutating ? "Creating..." : "Create Group"}
             </Button>
           </div>
         </form>
@@ -500,18 +616,33 @@ export function GroupsWorkspace() {
         }}
         title={`Delete "${deleteTarget?.name ?? "group"}"?`}
         description="This removes the group definition. Individual contacts remain in your directory."
-        confirmLabel="Delete Group"
+        confirmLabel={mutating ? "Deleting..." : "Delete Group"}
         destructive
-        onConfirm={() => {
-          if (!deleteTarget) return;
-          crmActions.deleteGroup(deleteTarget.id);
-          toast({
-            title: `Deleted "${deleteTarget.name}"`,
-            tone: "info",
-          });
+        onConfirm={async () => {
+          if (!deleteTarget || mutating) return;
+          setMutating(true);
+          try {
+            const res = await deleteContactGroupAction({
+              groupId: deleteTarget.id,
+            });
+            if (!res.success) {
+              toast({
+                title: "Delete failed",
+                description: res.error ?? "Permission denied.",
+                tone: "danger",
+              });
+              return;
+            }
+            toast({
+              title: `Deleted "${deleteTarget.name}"`,
+              tone: "success",
+            });
+            await refreshAll();
+          } finally {
+            setMutating(false);
+          }
         }}
       />
     </div>
   );
 }
-

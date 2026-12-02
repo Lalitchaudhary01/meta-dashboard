@@ -2,7 +2,7 @@ import { PrismaClient } from "@prisma/client";
 
 import { hashPassword } from "../lib/auth/encryption";
 import {
-  ALL_SERVER_PERMISSION_KEYS,
+  DEFAULT_ROLE_DEFINITIONS,
   SERVER_PERMISSION_CATALOG,
 } from "../lib/permissions";
 
@@ -144,66 +144,12 @@ async function main() {
     },
   });
 
-  // 3. System Roles (Admin, Manager, Agent, Analyst — intentionally NO Super Admin)
-  const roleDefs: Array<{
-    name: string;
-    description: string;
-    keys: readonly string[];
-  }> = [
-    {
-      name: "Admin",
-      description:
-        "Full organization governance across messaging, RBAC, channels, and developer tools.",
-      keys: ALL_SERVER_PERMISSION_KEYS,
-    },
-    {
-      name: "Manager",
-      description:
-        "Manages campaigns, templates, automation workflows, inbox queues, and reporting.",
-      keys: ALL_SERVER_PERMISSION_KEYS.filter(
-        (k) =>
-          !k.startsWith("team.roles") &&
-          !k.startsWith("integrations.api") &&
-          !k.startsWith("team.suspend") &&
-          !k.startsWith("security.manage")
-      ),
-    },
-    {
-      name: "Agent",
-      description:
-        "Handles assigned WhatsApp Inbox conversations, customer notes, and contact updates.",
-      keys: [
-        "dashboard.overview.view",
-        "inbox.conversations.view",
-        "inbox.messages.send",
-        "inbox.conversations.assign",
-        "inbox.conversations.close",
-        "inbox.notes.manage",
-        "contacts.view",
-        "contacts.create",
-        "contacts.edit",
-        "groups.view",
-        "templates.view",
-        "scheduled.view",
-      ],
-    },
-    {
-      name: "Analyst",
-      description:
-        "Read-only visibility into analytics dashboards, campaign funnels, and reports.",
-      keys: [
-        "dashboard.overview.view",
-        "dashboard.analytics.view",
-        "analytics.view",
-        "reports.analytics.view",
-        "reports.export",
-        "reports.team.view",
-        "campaigns.view",
-        "contacts.view",
-        "templates.view",
-      ],
-    },
-  ];
+  // 3. System Roles (ADMIN, MANAGER, AGENT, ANALYST — intentionally NO SUPER_ADMIN)
+  const roleDefs = DEFAULT_ROLE_DEFINITIONS.map((def) => ({
+    name: def.name,
+    description: def.description,
+    keys: def.permissions,
+  }));
 
   const roleIds = new Map<string, string>();
   for (const def of roleDefs) {
@@ -264,7 +210,7 @@ async function main() {
     },
   });
 
-  const adminRoleId = roleIds.get("Admin");
+  const adminRoleId = roleIds.get("ADMIN");
   if (adminRoleId) {
     await prisma.userRole.upsert({
       where: {

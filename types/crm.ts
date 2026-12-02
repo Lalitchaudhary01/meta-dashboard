@@ -112,26 +112,59 @@ export type ConversationPriority = "high" | "normal" | "low";
 
 export type MessageDirection = "inbound" | "outbound";
 
-export type MessageDeliveryStatus = "sent" | "delivered" | "read";
+export type MessageDeliveryStatus =
+  | "queued"
+  | "processing"
+  | "sent"
+  | "delivered"
+  | "read"
+  | "failed";
 
-export type MessageAttachmentType = "image" | "document" | "audio";
+export type MessageAttachmentType = "image" | "video" | "document" | "audio";
 
 export interface MessageAttachment {
   type: MessageAttachmentType;
   fileName: string;
   fileSize: string;
   caption?: string;
+  mediaUrl?: string;
+}
+
+export interface ConversationLabelTag {
+  id: string;
+  label: string;
+  color: string;
+}
+
+export interface ConversationInternalNote {
+  id: string;
+  authorId?: string | null;
+  authorName: string;
+  content: string;
+  createdAt: string;
 }
 
 export interface InboxMessage {
   id: string;
   conversationId: string;
   direction: MessageDirection;
+  messageType?:
+    | "text"
+    | "image"
+    | "video"
+    | "audio"
+    | "document"
+    | "location"
+    | "interactive"
+    | "template";
   senderName: string;
   text: string;
   timestamp: string;
   dateLabel: string;
   status?: MessageDeliveryStatus;
+  metaMessageId?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
   attachment?: MessageAttachment;
   templateName?: string;
   replyTo?: {
@@ -144,6 +177,8 @@ export interface InboxMessage {
 export interface Conversation {
   id: string;
   contactId: string;
+  whatsappAccountId?: string | null;
+  assignedToId?: string | null;
   status: ConversationStatus;
   priority: ConversationPriority;
   assignedTo: string | null;
@@ -152,8 +187,11 @@ export interface Conversation {
   lastSeenLabel: string;
   /** ISO timestamp of last customer-initiated message for 24h service window calculation. */
   lastCustomerMessageAt: string;
+  serviceWindowExpiresAt?: string | null;
   lastMessagePreview: string;
   lastMessageTimeLabel: string;
+  labels?: ConversationLabelTag[];
+  internalNotes?: ConversationInternalNote[];
   messages: InboxMessage[];
 }
 
@@ -177,24 +215,33 @@ export type CampaignStatus =
   | "Draft"
   | "Scheduled"
   | "Queued"
+  | "Processing"
   | "Running"
+  | "Paused"
   | "Completed"
   | "Partially Failed"
   | "Failed"
   | "Cancelled";
 
 export type CampaignRecipientStatus =
+  | "Pending"
+  | "Queued"
+  | "Processing"
   | "Sent"
   | "Delivered"
   | "Read"
   | "Failed"
-  | "Queued";
+  | "Skipped";
 
 export interface CampaignRecipient {
+  id?: string;
   contactId: string;
   name: string;
   phone: string;
   status: CampaignRecipientStatus;
+  attemptCount?: number;
+  metaMessageId?: string | null;
+  errorCode?: string | null;
   failureReason?: string;
   updatedAt: string;
 }
@@ -212,11 +259,13 @@ export interface Campaign {
   description: string;
   category: CampaignCategory;
   internalNotes: string;
+  whatsappAccountId?: string | null;
   audienceLabel: string;
   selectedContactIds: string[];
   selectedGroupIds: string[];
   templateId: string;
   variableMappings: Record<string, string>;
+  variableFallbacks?: Record<string, string>;
   totalTargeted: number;
   eligibleCount: number;
   excludedOptOutCount: number;

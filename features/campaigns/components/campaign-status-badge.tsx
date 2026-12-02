@@ -5,7 +5,9 @@ const CAMPAIGN_TONE: Record<CampaignStatus, StatusTone> = {
   Draft: "neutral",
   Scheduled: "warning",
   Queued: "info",
+  Processing: "info",
   Running: "info",
+  Paused: "warning",
   Completed: "success",
   "Partially Failed": "warning",
   Failed: "danger",
@@ -15,4 +17,3 @@ const CAMPAIGN_TONE: Record<CampaignStatus, StatusTone> = {
 export function CampaignStatusBadge({ status }: { status: CampaignStatus }) {
   return <StatusBadge label={status} tone={CAMPAIGN_TONE[status]} />;
 }
-

@@ -3,8 +3,12 @@
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 
-import { recordActivityLog, runAuthenticatedAction } from "@/lib/auth";
-import { createOutboundMessage } from "../services/message.server.service";
+import { runAuthenticatedAction } from "@/lib/auth";
+import {
+  sendMediaMessageForSession,
+  sendTemplateMessageForSession,
+  sendTextMessageForSession,
+} from "@/features/whatsapp-messaging/services/message.server.service";
 
 const sendMessageSchema = z.object({
   conversationId: z.string().uuid(),
@@ -27,36 +31,50 @@ const sendMessageSchema = z.object({
 });
 
 export async function sendMessageAction(input: unknown) {
-  return runAuthenticatedAction({
+  const res = await runAuthenticatedAction({
     permission: "inbox.messages.send",
     schema: sendMessageSchema,
     input,
     rateLimitKey: "inbox:send",
     maxRequestsPerMinute: 120,
     handler: async (ctx, parsed) => {
-      const msg = await createOutboundMessage({
-        organizationId: ctx.organizationId,
-        userId: ctx.userId,
+      if (parsed.type === "TEMPLATE") {
+        if (!parsed.templateId) {
+          throw new Error("Template selection is required.");
+        }
+        return sendTemplateMessageForSession(ctx, {
+          conversationId: parsed.conversationId,
+          templateId: parsed.templateId,
+          renderedText: parsed.text,
+          replyToMessageId: parsed.replyToMessageId,
+        });
+      }
+
+      if (parsed.attachment) {
+        return sendMediaMessageForSession(ctx, {
+          conversationId: parsed.conversationId,
+          mediaType: parsed.attachment.mediaType,
+          fileName: parsed.attachment.fileName,
+          mimeType: parsed.attachment.mimeType,
+          fileSize: parsed.attachment.fileSize,
+          mediaUrl: parsed.attachment.storageKey.startsWith("http")
+            ? parsed.attachment.storageKey
+            : undefined,
+          storageKey: parsed.attachment.storageKey,
+          caption: parsed.attachment.caption ?? parsed.text,
+          replyToMessageId: parsed.replyToMessageId,
+        });
+      }
+
+      return sendTextMessageForSession(ctx, {
         conversationId: parsed.conversationId,
-        type: parsed.type,
         text: parsed.text,
-        templateId: parsed.templateId,
         replyToMessageId: parsed.replyToMessageId,
-        attachment: parsed.attachment,
       });
-
-      await recordActivityLog(ctx, {
-        module: "WhatsApp Inbox",
-        category: "Conversations",
-        action: "SENT",
-        entityType: "Message",
-        entityId: msg.id,
-        description: `Queued outbound ${parsed.type.toLowerCase()} message`,
-      });
-
-      revalidatePath("/dashboard/inbox");
-      return { id: msg.id, status: msg.status };
     },
   });
+  if (res.success) {
+    revalidatePath("/dashboard/inbox");
+  }
+  return res;
 }
-

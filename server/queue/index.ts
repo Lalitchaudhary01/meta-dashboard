@@ -2,7 +2,9 @@ import { Queue, type JobsOptions } from "bullmq";
 import IORedis from "ioredis";
 
 export const QUEUE_NAMES = {
+  OUTBOUND_MESSAGES: "connectflow-outbound-messages",
   CAMPAIGNS: "connectflow-campaign-processing",
+  CAMPAIGN_MESSAGES: "connectflow-campaign-messages",
   SCHEDULED_MESSAGES: "connectflow-scheduled-messages",
   WEBHOOKS: "connectflow-webhook-processing",
   MESSAGE_STATUS: "connectflow-message-status-updates",

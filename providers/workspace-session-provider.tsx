@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useEffect, type ReactNode } from "react";
 
+import type { SessionOrganizationSummary } from "@/lib/auth";
 import { hydrateCrmStoreFromServer, type CrmStoreState } from "@/lib/crm-store";
 
 export interface WorkspaceSessionInfo {
@@ -16,6 +17,7 @@ export interface WorkspaceSessionInfo {
   organizationId: string | null;
   organizationName: string | null;
   permissions: string[];
+  memberships: SessionOrganizationSummary[];
 }
 
 const WorkspaceSessionContext = createContext<WorkspaceSessionInfo>({
@@ -24,6 +26,7 @@ const WorkspaceSessionContext = createContext<WorkspaceSessionInfo>({
   organizationId: null,
   organizationName: null,
   permissions: [],
+  memberships: [],
 });
 
 interface WorkspaceSessionProviderProps {
@@ -55,4 +58,3 @@ export function WorkspaceSessionProvider({
 export function useWorkspaceSession(): WorkspaceSessionInfo {
   return useContext(WorkspaceSessionContext);
 }
-

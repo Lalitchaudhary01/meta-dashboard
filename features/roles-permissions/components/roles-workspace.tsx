@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   Check,
@@ -24,9 +25,13 @@ import {
   ALL_PERMISSION_IDS,
   PERMISSION_CATEGORIES,
 } from "@/config/permissions";
-import { crmActions, useCrmState } from "@/lib/crm-store";
+import { useCrmState } from "@/lib/crm-store";
 import { cn } from "@/lib/utils";
 import { useToast } from "@/providers/toast-provider";
+import {
+  createRoleAction,
+  updateRolePermissionsAction,
+} from "../actions/role.action";
 import { isCriticalSelfPermissionLocked } from "../services/role.service";
 
 const SENSITIVE_PERMISSION_SET = new Set(
@@ -36,21 +41,22 @@ const SENSITIVE_PERMISSION_SET = new Set(
 );
 
 export function RolesWorkspace() {
+  const router = useRouter();
   const { roles, teamMembers } = useCrmState();
   const { toast } = useToast();
 
   const currentUserRoleId = useMemo(
-    () =>
-      teamMembers.find((m) => m.isCurrentUser)?.roleId ?? "role-admin",
+    () => teamMembers.find((m) => m.isCurrentUser)?.roleId ?? "",
     [teamMembers]
   );
 
   const [selectedRoleId, setSelectedRoleId] = useState<string>(
-    roles[0]?.id ?? "role-admin"
+    roles[0]?.id ?? ""
   );
   const [search, setSearch] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
+  const [savingPermissions, setSavingPermissions] = useState(false);
 
   const [draft, setDraft] = useState<{
     roleId: string;
@@ -181,25 +187,42 @@ export function RolesWorkspace() {
     );
   };
 
-  const commitSave = () => {
-    if (!selectedRole) return;
-    crmActions.updateRolePermissions(selectedRole.id, activePermissions);
-    setDraft(null);
-    setConfirmSaveOpen(false);
-    toast({
-      title: "Permissions updated",
-      description: `Saved ${activePermissions.length} permission(s) for ${selectedRole.name}.`,
-      tone: "success",
-    });
+  const commitSave = async () => {
+    if (!selectedRole || savingPermissions) return;
+    setSavingPermissions(true);
+    try {
+      const res = await updateRolePermissionsAction({
+        roleId: selectedRole.id,
+        permissions: activePermissions,
+      });
+      if (!res.success) {
+        toast({
+          title: "Could not update permissions",
+          description: res.error ?? "Permission change was rejected.",
+          tone: "danger",
+        });
+        return;
+      }
+      setDraft(null);
+      setConfirmSaveOpen(false);
+      toast({
+        title: "Permissions updated",
+        description: `Saved ${activePermissions.length} permission(s) for ${selectedRole.name}.`,
+        tone: "success",
+      });
+      router.refresh();
+    } finally {
+      setSavingPermissions(false);
+    }
   };
 
   const handleSaveClick = () => {
-    if (!selectedRole || !isDirty) return;
+    if (!selectedRole || !isDirty || savingPermissions) return;
     if (touchesSensitivePermission || selectedRole.isSystem) {
       setConfirmSaveOpen(true);
       return;
     }
-    commitSave();
+    void commitSave();
   };
 
   if (!selectedRole) {
@@ -494,16 +517,19 @@ export function RolesWorkspace() {
         open={createOpen}
         onOpenChange={setCreateOpen}
         roles={roles}
-        onCreateRole={(input) => {
-          const created = crmActions.createRole(input);
-          setSelectedRoleId(created.id);
-          setDraft(null);
-          toast({
-            title: "Role created",
-            description: `Created "${created.name}" with ${created.permissions.length} permission(s).`,
-            tone: "success",
-          });
-          return created;
+        onCreateRole={async (input) => {
+          const res = await createRoleAction(input);
+          if (res.success && res.data?.id) {
+            setSelectedRoleId(res.data.id);
+            setDraft(null);
+            toast({
+              title: "Role created",
+              description: `Created "${input.name}" with ${input.permissions.length} permission(s).`,
+              tone: "success",
+            });
+            router.refresh();
+          }
+          return res;
         }}
       />
 
@@ -512,8 +538,8 @@ export function RolesWorkspace() {
         onOpenChange={setConfirmSaveOpen}
         title="Confirm Permission Changes"
         description={`You are modifying ${selectedRole.isSystem ? "a system role" : "permissions"} for "${selectedRole.name}" (+${diffSummary.added.length} added, -${diffSummary.removed.length} removed)${touchesSensitivePermission ? ", including sensitive permissions" : ""}. Apply these access changes immediately?`}
-        confirmLabel="Apply Changes"
-        onConfirm={commitSave}
+        confirmLabel={savingPermissions ? "Applying..." : "Apply Changes"}
+        onConfirm={() => void commitSave()}
       />
 
       <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs text-muted-foreground">

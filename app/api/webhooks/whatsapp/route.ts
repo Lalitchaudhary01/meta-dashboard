@@ -1,35 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { isDatabaseConfigured, prisma } from "@/lib/prisma";
-import { enqueueIdempotentJob, QUEUE_NAMES } from "@/server/queue";
+import { isDatabaseConfigured } from "@/lib/prisma";
+import {
+  enqueueIdempotentJob,
+  isRedisConfigured,
+  QUEUE_NAMES,
+} from "@/server/queue";
 import { recordAndCheckDuplicateWebhookEvent } from "@/server/queue/processors";
 import { checkRateLimit } from "@/server/middleware/rate-limit";
 import {
+  applyMetaStatusWebhookUpdate,
+  getWebhookAppSecret,
+  processInboundWebhookMessage,
+  resolveWhatsAppAccountFromWebhook,
   verifyMetaWebhookChallenge,
   verifyMetaWebhookSignature,
-} from "@/server/integrations/meta-whatsapp.service";
-
-interface MetaWebhookEntry {
-  id: string; // WABA ID
-  changes?: Array<{
-    field?: string;
-    value?: {
-      statuses?: Array<{
-        id: string;
-        status: "sent" | "delivered" | "read" | "failed";
-        timestamp?: string;
-        errors?: Array<{ code?: number; title?: string }>;
-      }>;
-      messages?: Array<{
-        id: string;
-        from: string;
-        type: string;
-        timestamp?: string;
-        text?: { body?: string };
-      }>;
-    };
-  }>;
-}
+  type MetaWebhookPayload,
+} from "@/server/integrations/whatsapp";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -47,7 +34,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const ip = request.headers.get("x-forwarded-for")?.split(",")[0] ?? "unknown";
+  const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
   const rate = checkRateLimit(`webhook:meta:${ip}`, 300, 60_000);
   if (!rate.allowed) {
     return NextResponse.json(
@@ -56,10 +43,22 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const appSecret = getWebhookAppSecret();
+  if (!appSecret) {
+    return NextResponse.json(
+      {
+        error: "WhatsApp webhook signature secret is not configured.",
+        code: "NOT_CONFIGURED",
+      },
+      { status: 503 }
+    );
+  }
+
+  // Read exact raw body bytes BEFORE JSON parsing for HMAC-SHA256 verification
   const rawBody = await request.text();
   const signature = request.headers.get("x-hub-signature-256");
 
-  if (!verifyMetaWebhookSignature(rawBody, signature)) {
+  if (!verifyMetaWebhookSignature(rawBody, signature, appSecret)) {
     return NextResponse.json(
       { error: "Invalid X-Hub-Signature-256 header" },
       { status: 401 }
@@ -73,20 +72,37 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const payload = JSON.parse(rawBody) as { entry?: MetaWebhookEntry[] };
+  let payload: MetaWebhookPayload;
+  try {
+    payload = JSON.parse(rawBody) as MetaWebhookPayload;
+  } catch {
+    return NextResponse.json(
+      { error: "Malformed JSON webhook payload" },
+      { status: 400 }
+    );
+  }
+
   const entries = payload.entry ?? [];
+  const redisEnabled = isRedisConfigured();
   let acceptedEvents = 0;
 
   for (const entry of entries) {
-    const waAccount = await prisma.whatsAppAccount.findFirst({
-      where: { wabaId: entry.id },
-      select: { id: true, organizationId: true },
-    });
-    if (!waAccount) continue;
-
     for (const change of entry.changes ?? []) {
       const val = change.value;
       if (!val) continue;
+
+      const waAccount = await resolveWhatsAppAccountFromWebhook({
+        wabaId: entry.id,
+        phoneNumberId: val.metadata?.phone_number_id,
+      });
+      if (!waAccount) continue;
+
+      const contactNamesByWaId = new Map<string, string>();
+      for (const c of val.contacts ?? []) {
+        if (c.wa_id && c.profile?.name) {
+          contactNamesByWaId.set(c.wa_id, c.profile.name);
+        }
+      }
 
       for (const st of val.statuses ?? []) {
         const externalId = `status:${st.id}:${st.status}`;
@@ -101,21 +117,25 @@ export async function POST(request: NextRequest) {
         if (dedup.duplicate) continue;
         acceptedEvents += 1;
 
-        await enqueueIdempotentJob(
-          QUEUE_NAMES.MESSAGE_STATUS,
-          "status-update",
-          {
+        if (redisEnabled) {
+          await enqueueIdempotentJob(
+            QUEUE_NAMES.MESSAGE_STATUS,
+            "status-update",
+            {
+              organizationId: waAccount.organizationId,
+              eventId: dedup.eventId,
+              externalEventId: externalId,
+              statusEvent: st,
+            },
+            externalId
+          );
+        } else {
+          await applyMetaStatusWebhookUpdate({
             organizationId: waAccount.organizationId,
-            externalEventId: externalId,
-            metaMessageId: st.id,
-            status: st.status.toUpperCase(),
-            errorCode: st.errors?.[0]?.code
-              ? String(st.errors[0].code)
-              : undefined,
-            errorMessage: st.errors?.[0]?.title,
-          },
-          externalId
-        );
+            eventId: dedup.eventId,
+            statusEvent: st,
+          });
+        }
       }
 
       for (const msg of val.messages ?? []) {
@@ -131,21 +151,40 @@ export async function POST(request: NextRequest) {
         if (dedup.duplicate) continue;
         acceptedEvents += 1;
 
-        await enqueueIdempotentJob(
-          QUEUE_NAMES.WEBHOOKS,
-          "inbound-message",
-          {
+        const contactName = contactNamesByWaId.get(msg.from);
+
+        if (redisEnabled) {
+          await enqueueIdempotentJob(
+            QUEUE_NAMES.WEBHOOKS,
+            "inbound-message",
+            {
+              organizationId: waAccount.organizationId,
+              whatsappAccountId: waAccount.id,
+              eventId: dedup.eventId,
+              contactName,
+              message: msg,
+            },
+            externalId
+          );
+        } else {
+          await processInboundWebhookMessage({
             organizationId: waAccount.organizationId,
             whatsappAccountId: waAccount.id,
             eventId: dedup.eventId,
+            contactName,
             message: msg,
-          },
-          externalId
-        );
+          });
+        }
       }
     }
   }
 
-  return NextResponse.json({ received: true, acceptedEvents }, { status: 200 });
+  return NextResponse.json(
+    {
+      received: true,
+      acceptedEvents,
+      queued: redisEnabled,
+    },
+    { status: 200 }
+  );
 }
-

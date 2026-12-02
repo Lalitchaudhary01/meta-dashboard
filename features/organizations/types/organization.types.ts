@@ -23,3 +23,4 @@ export interface InvitationPreview {
   expiresAt: string;
   userExists: boolean;
 }
+

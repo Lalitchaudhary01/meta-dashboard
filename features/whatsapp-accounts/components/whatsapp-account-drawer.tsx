@@ -3,11 +3,12 @@
 import { useState } from "react";
 import {
   Activity,
-  CheckCircle2,
   Edit3,
+  KeyRound,
   Phone,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   Unplug,
   X,
 } from "lucide-react";
@@ -19,31 +20,41 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import type { ActionResult } from "@/types/api";
 import type {
-  WhatsAppAccountConnectionStatus,
-  WhatsAppBusinessAccount,
-} from "@/types/admin";
+  WhatsAppAccountWithRuntime,
+  WhatsAppRuntimeBadge,
+} from "../types/whatsapp-account.types";
 
 interface WhatsAppAccountDrawerProps {
-  account: WhatsAppBusinessAccount | null;
+  account: WhatsAppAccountWithRuntime | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onUpdate: (id: string, patch: Partial<WhatsAppBusinessAccount>) => void;
-  onOpenWizard: () => void;
+  onUpdate: (
+    id: string,
+    patch: {
+      businessName?: string;
+      displayName?: string;
+      displayPhoneNumber?: string;
+      accessToken?: string;
+      status?: "DISCONNECTED" | "PENDING_SETUP";
+    }
+  ) => Promise<ActionResult<{ id: string }>>;
+  onValidate: (id: string) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
 }
 
-function getConnectionTone(
-  status: WhatsAppAccountConnectionStatus
+function runtimeTone(
+  status: WhatsAppRuntimeBadge
 ): "success" | "warning" | "danger" | "neutral" {
   switch (status) {
-    case "Connected":
+    case "CONNECTED":
       return "success";
-    case "Pending Setup":
+    case "NOT_CONFIGURED":
       return "warning";
-    case "Requires Attention":
+    case "ERROR":
       return "danger";
-    case "Not Connected":
-    case "Disconnected":
+    case "DISCONNECTED":
       return "neutral";
   }
 }
@@ -53,19 +64,43 @@ function EditAccountForm({
   onSave,
   onCancel,
 }: {
-  account: WhatsAppBusinessAccount;
-  onSave: (patch: Partial<WhatsAppBusinessAccount>) => void;
+  account: WhatsAppAccountWithRuntime;
+  onSave: (patch: {
+    businessName?: string;
+    displayName?: string;
+    displayPhoneNumber?: string;
+    accessToken?: string;
+  }) => Promise<ActionResult<{ id: string }>>;
   onCancel: () => void;
 }) {
   const [businessName, setBusinessName] = useState(account.businessName);
   const [displayName, setDisplayName] = useState(account.displayName);
   const [phoneNumber, setPhoneNumber] = useState(account.phoneNumber);
+  const [accessToken, setAccessToken] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const res = await onSave({
+        businessName: businessName.trim() || account.businessName,
+        displayName: displayName.trim() || account.displayName,
+        displayPhoneNumber: phoneNumber.trim() || account.phoneNumber,
+        ...(accessToken.trim() ? { accessToken: accessToken.trim() } : {}),
+      });
+      if (res.success) {
+        onCancel();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3.5">
       <div className="flex items-center justify-between">
         <span className="text-xs font-semibold text-foreground">
-          Edit Account Labels (Demo)
+          Update Account &amp; Credentials
         </span>
         <Button
           type="button"
@@ -99,7 +134,7 @@ function EditAccountForm({
         </div>
         <div className="space-y-1">
           <label className="text-[11px] text-muted-foreground">
-            Phone Number
+            Display Phone
           </label>
           <Input
             value={phoneNumber}
@@ -107,19 +142,26 @@ function EditAccountForm({
           />
         </div>
       </div>
+      <div className="space-y-1">
+        <label className="flex items-center gap-1 text-[11px] text-muted-foreground">
+          <KeyRound className="h-3 w-3" />
+          Rotate System User Access Token (optional)
+        </label>
+        <Input
+          type="password"
+          value={accessToken}
+          onChange={(e) => setAccessToken(e.target.value)}
+          placeholder="Leave blank to keep existing encrypted token"
+        />
+      </div>
       <div className="flex justify-end">
         <Button
           type="button"
           size="sm"
-          onClick={() =>
-            onSave({
-              businessName: businessName.trim() || account.businessName,
-              displayName: displayName.trim() || account.displayName,
-              phoneNumber: phoneNumber.trim() || account.phoneNumber,
-            })
-          }
+          disabled={saving}
+          onClick={() => void handleSave()}
         >
-          Save Details
+          {saving ? "Saving..." : "Save Configuration"}
         </Button>
       </div>
     </div>
@@ -131,10 +173,14 @@ export function WhatsAppAccountDrawer({
   open,
   onOpenChange,
   onUpdate,
-  onOpenWizard,
+  onValidate,
+  onDelete,
 }: WhatsAppAccountDrawerProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<
+    "disconnect" | "delete" | null
+  >(null);
+  const [busy, setBusy] = useState(false);
 
   if (!account) {
     return (
@@ -163,44 +209,50 @@ export function WhatsAppAccountDrawer({
         widthClass="w-full max-w-lg"
         footer={
           <div className="flex flex-wrap items-center justify-between gap-2">
-            {account.connectionStatus === "Connected" ||
-            account.connectionStatus === "Pending Setup" ? (
+            <div className="flex items-center gap-2">
+              {account.runtimeStatus !== "DISCONNECTED" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setConfirmAction("disconnect")}
+                >
+                  <Unplug className="mr-1.5 h-3.5 w-3.5" />
+                  Disconnect
+                </Button>
+              ) : null}
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 className="text-danger hover:text-danger"
-                onClick={() => setConfirmDisconnect(true)}
+                disabled={busy}
+                onClick={() => setConfirmAction("delete")}
               >
-                <Unplug className="mr-1.5 h-3.5 w-3.5" />
-                Disconnect
+                <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+                Delete
               </Button>
-            ) : (
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => {
-                  onOpenChange(false);
-                  onOpenWizard();
-                }}
-              >
-                <CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />
-                Run Setup Wizard
-              </Button>
-            )}
+            </div>
 
             <Button
               type="button"
               variant="outline"
               size="sm"
-              onClick={() =>
-                onUpdate(account.id, {
-                  lastSynced: "Synced just now (Demo)",
-                })
-              }
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onValidate(account.id);
+                } finally {
+                  setBusy(false);
+                }
+              }}
             >
-              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-              Refresh Status
+              <RefreshCw
+                className={`mr-1.5 h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`}
+              />
+              {busy ? "Validating..." : "Validate with Meta"}
             </Button>
           </div>
         }
@@ -209,12 +261,14 @@ export function WhatsAppAccountDrawer({
           <div className="flex items-start justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5">
               <StatusBadge
-                label={account.connectionStatus}
-                tone={getConnectionTone(account.connectionStatus)}
+                label={account.runtimeStatus}
+                tone={runtimeTone(account.runtimeStatus)}
                 withDot
               />
               <Badge variant="outline" className="text-[11px]">
-                {account.accountStatus}
+                {account.hasEncryptedCredential
+                  ? "Encrypted token stored"
+                  : "Env fallback / unset"}
               </Badge>
               <Badge variant="default" className="text-[11px]">
                 Quality: {account.qualityRating}
@@ -238,15 +292,12 @@ export function WhatsAppAccountDrawer({
               key={account.id}
               account={account}
               onCancel={() => setEditingId(null)}
-              onSave={(patch) => {
-                onUpdate(account.id, patch);
-                setEditingId(null);
-              }}
+              onSave={(patch) => onUpdate(account.id, patch)}
             />
           ) : null}
 
           <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
-            <span className="font-medium text-foreground">API Health: </span>
+            <span className="font-medium text-foreground">API Status: </span>
             {account.apiHealth}
           </div>
 
@@ -340,19 +391,43 @@ export function WhatsAppAccountDrawer({
       </SideDrawer>
 
       <ConfirmationDialog
-        open={confirmDisconnect}
-        onOpenChange={setConfirmDisconnect}
-        title="Disconnect Demo Channel"
-        description={`Disconnect ${account.businessName} (${account.phoneNumber}) from the ConnectFlow workspace? You can reconnect via the setup wizard anytime.`}
+        open={confirmAction === "disconnect"}
+        onOpenChange={(v) => {
+          if (!v) setConfirmAction(null);
+        }}
+        title="Disconnect WhatsApp Account"
+        description={`Disconnect ${account.businessName} (${account.phoneNumber}) from ConnectFlow? Outbound sends using this account will pause until revalidated.`}
         confirmLabel="Disconnect"
         destructive
-        onConfirm={() => {
-          onUpdate(account.id, {
-            connectionStatus: "Disconnected",
-            webhookStatus: "Disconnected in demo workspace",
-            apiHealth: "Disconnected (Demo Mode)",
-          });
-          setConfirmDisconnect(false);
+        onConfirm={async () => {
+          setBusy(true);
+          try {
+            await onUpdate(account.id, { status: "DISCONNECTED" });
+            setConfirmAction(null);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+
+      <ConfirmationDialog
+        open={confirmAction === "delete"}
+        onOpenChange={(v) => {
+          if (!v) setConfirmAction(null);
+        }}
+        title="Delete WhatsApp Account"
+        description={`Remove ${account.businessName} (${account.phoneNumber}) and its stored encrypted credentials? Historical conversations will be preserved.`}
+        confirmLabel="Delete Account"
+        destructive
+        onConfirm={async () => {
+          setBusy(true);
+          try {
+            await onDelete(account.id);
+            setConfirmAction(null);
+            onOpenChange(false);
+          } finally {
+            setBusy(false);
+          }
         }}
       />
     </>

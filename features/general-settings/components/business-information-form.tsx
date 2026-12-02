@@ -16,7 +16,7 @@ import type { BusinessInfoSettings } from "@/types/settings";
 
 interface BusinessInformationFormProps {
   business: BusinessInfoSettings;
-  onSave: (next: BusinessInfoSettings) => void;
+  onSave: (next: BusinessInfoSettings) => Promise<void> | void;
 }
 
 const TIMEZONES = [
