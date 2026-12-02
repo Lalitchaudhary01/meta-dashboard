@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { ContactsWorkspace } from "@/components/contacts/contacts-workspace";
+import { ContactsWorkspace } from "@/features/contacts";
 
 export const metadata: Metadata = {
   title: "Contacts",

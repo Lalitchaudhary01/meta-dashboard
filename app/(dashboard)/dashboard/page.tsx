@@ -1,12 +1,12 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
 
-import { OverviewDashboard } from "@/components/dashboard/overview-dashboard";
+import { OverviewDashboard } from "@/features/overview";
 import { DashboardOverviewSkeleton } from "@/components/shared/loading-skeleton";
 import { getDemoDashboardOverview } from "@/config/dashboard";
 import { getSessionContext } from "@/lib/auth";
 import { isDatabaseConfigured } from "@/lib/prisma";
-import { loadDashboardOverviewFromDb } from "@/lib/services/bootstrap.service";
+import { loadDashboardOverviewFromDb } from "@/server/services/bootstrap.service";
 
 export const metadata: Metadata = {
   title: "Overview",

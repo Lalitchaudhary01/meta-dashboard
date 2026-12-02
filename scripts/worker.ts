@@ -1,4 +1,4 @@
-import { startBackgroundWorkers } from "../lib/queues/processors";
+import { startBackgroundWorkers } from "../server/queue/processors";
 
 const workers = startBackgroundWorkers();
 console.log(

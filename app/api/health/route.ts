@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { isDatabaseConfigured, prisma } from "@/lib/prisma";
-import { isRedisConfigured } from "@/lib/queues";
+import { isRedisConfigured } from "@/server/queue";
 
 export async function GET() {
   const dbConfigured = isDatabaseConfigured();

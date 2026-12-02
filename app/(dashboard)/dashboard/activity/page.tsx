@@ -1,4 +1,4 @@
-import { ActivityWorkspace } from "@/components/activity/activity-workspace";
+import { ActivityWorkspace } from "@/features/activity-logs";
 
 export default function ActivityPage() {
   return <ActivityWorkspace />;

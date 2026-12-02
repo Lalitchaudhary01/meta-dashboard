@@ -1,4 +1,4 @@
-import { IntegrationsWorkspace } from "@/components/integrations/integrations-workspace";
+import { IntegrationsWorkspace } from "@/features/integrations";
 
 export default function IntegrationsPage() {
   return <IntegrationsWorkspace />;

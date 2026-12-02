@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { NotificationsWorkspace } from "@/components/settings/notifications-workspace";
+import { NotificationsWorkspace } from "@/features/notifications";
 
 export const metadata: Metadata = { title: "Notifications" };
 

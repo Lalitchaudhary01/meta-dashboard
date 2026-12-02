@@ -4,7 +4,7 @@ import { redirect } from "next/navigation";
 import { AppShell } from "@/components/layout/app-shell";
 import { getSessionContext } from "@/lib/auth";
 import { isDatabaseConfigured } from "@/lib/prisma";
-import { loadWorkspaceBootstrap } from "@/lib/services/bootstrap.service";
+import { loadWorkspaceBootstrap } from "@/server/services/bootstrap.service";
 import { ToastProvider } from "@/providers/toast-provider";
 import { WorkspaceSessionProvider } from "@/providers/workspace-session-provider";
 

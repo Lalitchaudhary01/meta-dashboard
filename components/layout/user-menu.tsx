@@ -11,7 +11,7 @@ import {
   User,
 } from "lucide-react";
 
-import { logoutAction } from "@/action/auth.action";
+import { logoutAction } from "@/features/auth";
 import { Avatar } from "@/components/ui/avatar";
 import {
   DropdownMenu,

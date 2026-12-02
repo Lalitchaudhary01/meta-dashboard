@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { CampaignReportsWorkspace } from "@/components/reports/campaign-reports-workspace";
+import { CampaignReportsWorkspace } from "@/features/campaign-reports";
 
 export const metadata: Metadata = {
   title: "Campaign Reports",

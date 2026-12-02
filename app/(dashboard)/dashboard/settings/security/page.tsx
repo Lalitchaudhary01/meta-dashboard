@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { SecurityWorkspace } from "@/components/settings/security-workspace";
+import { SecurityWorkspace } from "@/features/security";
 
 export const metadata: Metadata = { title: "Security" };
 

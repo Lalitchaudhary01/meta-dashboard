@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
-import { CampaignDetailWorkspace } from "@/components/campaigns/campaign-detail-workspace";
+import { CampaignDetailWorkspace } from "@/features/campaigns";
 import { Skeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata: Metadata = {

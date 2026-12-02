@@ -1,6 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 
-import { hashPassword } from "../lib/encryption";
+import { hashPassword } from "../lib/auth/encryption";
 import {
   ALL_SERVER_PERMISSION_KEYS,
   SERVER_PERMISSION_CATALOG,

@@ -6,7 +6,7 @@ import {
   Reply,
   Video,
 } from "lucide-react";
-import { renderManagedTemplateBody } from "@/services/templates.service";
+import { renderManagedTemplateBody } from "@/lib/utils";
 import type { TemplateButton, TemplateHeaderType } from "@/types/modules";
 
 interface TemplatePreviewProps {

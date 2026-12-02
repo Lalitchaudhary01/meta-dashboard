@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
-import { GroupDetailWorkspace } from "@/components/groups/group-detail-workspace";
+import { GroupDetailWorkspace } from "@/features/contact-groups";
 import { Skeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata: Metadata = {

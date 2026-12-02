@@ -6,34 +6,34 @@ import {
   createContactGroupAction,
   deleteContactGroupAction,
   removeContactFromGroupAction,
-} from "@/action/contact-group.action";
-import { bulkAssignTagAction } from "@/action/contact-tag.action";
+} from "@/features/contact-groups/actions/contact-group.action";
+import { bulkAssignTagAction } from "@/features/contacts/actions/contact-tag.action";
 import {
   addContactNoteAction,
   createContactAction,
   deleteContactsAction,
   importContactsAction,
   updateContactAction,
-} from "@/action/contact.action";
-import { createCampaignAction, updateCampaignStatusAction } from "@/action/campaign.action";
+} from "@/features/contacts/actions/contact.action";
+import { createCampaignAction, updateCampaignStatusAction } from "@/features/campaigns/actions/campaign.action";
 import {
   assignConversationAction,
   setConversationReadStateAction,
   updateConversationStatusAction,
-} from "@/action/inbox.action";
-import { updateIntegrationAction } from "@/action/integration.action";
-import { sendMessageAction } from "@/action/message.action";
+} from "@/features/inbox/actions/inbox.action";
+import { updateIntegrationAction } from "@/features/integrations/actions/integration.action";
+import { sendMessageAction } from "@/features/inbox/actions/message.action";
 import {
   deleteNotificationAction,
   markAllNotificationsReadAction,
   markNotificationReadAction,
   updateNotificationPreferencesAction,
-} from "@/action/notification.action";
-import { createRoleAction, updateRolePermissionsAction } from "@/action/role.action";
+} from "@/features/notifications/actions/notification.action";
+import { createRoleAction, updateRolePermissionsAction } from "@/features/roles-permissions/actions/role.action";
 import {
   cancelScheduledMessageAction,
   createScheduledMessageAction,
-} from "@/action/scheduled-message.action";
+} from "@/features/scheduled-messages/actions/scheduled-message.action";
 import {
   disableTwoFactorAction,
   enableTwoFactorAction,
@@ -41,39 +41,39 @@ import {
   revokeUserSessionAction,
   toggleLoginVerificationAction,
   updateSecurityEmailAction,
-} from "@/action/security.action";
+} from "@/features/security/actions/security.action";
 import {
   updateBusinessInformationSettingsAction,
   updateMessagingSettingsAction,
   updateRegionalSettingsAction,
   updateWorkspacePrefsAction,
   updateWorkspaceProfileSettingsAction,
-} from "@/action/settings.action";
+} from "@/features/general-settings/actions/settings.action";
 import {
   bulkUpdateMemberRoleAction,
   inviteMemberAction,
   removeMemberAction,
   updateMemberAction,
-} from "@/action/team.action";
-import { createTemplateAction, deleteTemplateAction } from "@/action/template.action";
+} from "@/features/team-members/actions/team.action";
+import { createTemplateAction, deleteTemplateAction } from "@/features/templates/actions/template.action";
 import {
   createWorkflowAction,
   saveWorkflowNodesAction,
   updateWorkflowStatusAction,
-} from "@/action/workflow.action";
-import { createApiKeyAction, revokeApiKeyAction } from "@/action/api-key.action";
+} from "@/features/automation/actions/workflow.action";
+import { createApiKeyAction, revokeApiKeyAction } from "@/features/api-webhooks/actions/api-key.action";
 import {
   updateBillingProfileAction,
   updateUsageAlertsAction,
-} from "@/action/billing.action";
+} from "@/features/billing/actions/billing.action";
 import {
   deleteWebhookAction,
   upsertWebhookAction,
-} from "@/action/webhook.action";
+} from "@/features/api-webhooks/actions/webhook.action";
 import {
   connectWhatsAppAccountAction,
   updateWhatsAppAccountAction,
-} from "@/action/whatsapp-account.action";
+} from "@/features/whatsapp-accounts/actions/whatsapp-account.action";
 import type { ActionResult } from "@/types/api";
 import {
   CURRENT_AGENT,

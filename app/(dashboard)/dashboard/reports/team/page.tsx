@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { TeamPerformanceWorkspace } from "@/components/reports/team-performance-workspace";
+import { TeamPerformanceWorkspace } from "@/features/team-performance";
 
 export const metadata: Metadata = {
   title: "Team Performance",

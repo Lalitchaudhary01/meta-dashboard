@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { ScheduledWorkspace } from "@/components/scheduled/scheduled-workspace";
+import { ScheduledWorkspace } from "@/features/scheduled-messages";
 
 export const metadata: Metadata = {
   title: "Scheduled Messages",

@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
-import { InboxWorkspace } from "@/components/inbox/inbox-workspace";
+import { InboxWorkspace } from "@/features/inbox";
 import { Skeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata: Metadata = {

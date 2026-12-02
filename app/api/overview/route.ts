@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getSessionContext } from "@/lib/auth";
-import { loadDashboardOverviewFromDb } from "@/lib/services/bootstrap.service";
+import { loadDashboardOverviewFromDb } from "@/server/services/bootstrap.service";
 import type { DateRangePreset } from "@/types/dashboard";
 
 export async function GET(request: NextRequest) {

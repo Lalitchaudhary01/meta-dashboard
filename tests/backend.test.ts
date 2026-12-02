@@ -10,19 +10,17 @@ import {
   sha256Hex,
   verifyHmacSha256Signature,
   verifyPassword,
-} from "../lib/encryption";
+} from "../lib/auth/encryption";
 import {
   hasPermission,
   isDisallowedRoleName,
   preventsSelfAdminLockout,
-} from "../lib/permissions";
-import { checkRateLimit } from "../lib/rate-limit";
-import { filterEligibleMarketingRecipients } from "../lib/services/contacts.service";
-import { normalizePhoneE164 } from "../lib/services/meta-whatsapp.service";
-import {
-  isServiceWindowActive,
-  validateWorkflowNodesForActivation,
-} from "../lib/services/messaging.service";
+} from "../lib/permissions/rbac";
+import { checkRateLimit } from "../server/middleware/rate-limit";
+import { filterEligibleMarketingRecipients } from "../features/contacts/services/consent.helpers";
+import { normalizePhoneE164 } from "../server/integrations/meta-whatsapp.service";
+import { isServiceWindowActive } from "../features/inbox/services/service-window.helpers";
+import { validateWorkflowNodesForActivation } from "../features/automation/services/workflow.helpers";
 
 const TEST_AES_KEY =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

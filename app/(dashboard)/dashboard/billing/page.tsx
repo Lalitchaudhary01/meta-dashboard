@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { BillingWorkspace } from "@/components/billing/billing-workspace";
+import { BillingWorkspace } from "@/features/billing";
 
 export const metadata: Metadata = { title: "Billing & Usage" };
 

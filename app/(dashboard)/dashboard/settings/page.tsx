@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { GeneralSettingsWorkspace } from "@/components/settings/general-settings-workspace";
+import { GeneralSettingsWorkspace } from "@/features/general-settings";
 
 export const metadata: Metadata = { title: "General Settings" };
 

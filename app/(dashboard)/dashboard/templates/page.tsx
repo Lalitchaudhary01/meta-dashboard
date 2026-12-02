@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { TemplatesWorkspace } from "@/components/templates/templates-workspace";
+import { TemplatesWorkspace } from "@/features/templates";
 
 export const metadata: Metadata = {
   title: "Message Templates",

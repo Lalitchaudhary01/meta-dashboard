@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { AutomationWorkspace } from "@/components/automation/automation-workspace";
+import { AutomationWorkspace } from "@/features/automation";
 
 export const metadata: Metadata = {
   title: "Automation",

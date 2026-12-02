@@ -1,4 +1,4 @@
-import { DevelopersWorkspace } from "@/components/developers/developers-workspace";
+import { DevelopersWorkspace } from "@/features/api-webhooks";
 
 export default function DevelopersPage() {
   return <DevelopersWorkspace />;

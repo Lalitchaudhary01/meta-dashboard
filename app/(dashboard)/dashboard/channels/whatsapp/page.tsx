@@ -1,4 +1,4 @@
-import { WhatsAppAccountsWorkspace } from "@/components/channels/whatsapp-accounts-workspace";
+import { WhatsAppAccountsWorkspace } from "@/features/whatsapp-accounts";
 
 export default function WhatsAppAccountsPage() {
   return <WhatsAppAccountsWorkspace />;

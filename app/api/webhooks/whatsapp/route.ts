@@ -1,13 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { isDatabaseConfigured, prisma } from "@/lib/prisma";
-import { enqueueIdempotentJob, QUEUE_NAMES } from "@/lib/queues";
-import { recordAndCheckDuplicateWebhookEvent } from "@/lib/queues/processors";
-import { checkRateLimit } from "@/lib/rate-limit";
+import { enqueueIdempotentJob, QUEUE_NAMES } from "@/server/queue";
+import { recordAndCheckDuplicateWebhookEvent } from "@/server/queue/processors";
+import { checkRateLimit } from "@/server/middleware/rate-limit";
 import {
   verifyMetaWebhookChallenge,
   verifyMetaWebhookSignature,
-} from "@/lib/services/meta-whatsapp.service";
+} from "@/server/integrations/meta-whatsapp.service";
 
 interface MetaWebhookEntry {
   id: string; // WABA ID

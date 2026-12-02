@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { AnalyticsWorkspace } from "@/components/analytics/analytics-workspace";
+import { AnalyticsWorkspace } from "@/features/analytics";
 
 export const metadata: Metadata = {
   title: "Analytics",

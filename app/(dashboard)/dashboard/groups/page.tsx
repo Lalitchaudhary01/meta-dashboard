@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { GroupsWorkspace } from "@/components/groups/groups-workspace";
+import { GroupsWorkspace } from "@/features/contact-groups";
 
 export const metadata: Metadata = {
   title: "Contact Groups",
