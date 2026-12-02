@@ -1,9 +1,5 @@
-import type { Metadata } from "next";
-import { ComingSoonPage } from "@/components/shared/coming-soon-page";
-
-export const metadata: Metadata = { title: "Integrations" };
+import { IntegrationsWorkspace } from "@/components/integrations/integrations-workspace";
 
 export default function IntegrationsPage() {
-  return <ComingSoonPage path="/dashboard/integrations" />;
+  return <IntegrationsWorkspace />;
 }
-

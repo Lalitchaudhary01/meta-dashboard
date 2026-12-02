@@ -1,9 +1,12 @@
 import type { Metadata } from "next";
-import { ComingSoonPage } from "@/components/shared/coming-soon-page";
+import { ContactsWorkspace } from "@/components/contacts/contacts-workspace";
 
-export const metadata: Metadata = { title: "Contacts" };
+export const metadata: Metadata = {
+  title: "Contacts",
+  description:
+    "Manage your customers, leads and WhatsApp communication directory.",
+};
 
 export default function ContactsPage() {
-  return <ComingSoonPage path="/dashboard/contacts" />;
+  return <ContactsWorkspace />;
 }
-

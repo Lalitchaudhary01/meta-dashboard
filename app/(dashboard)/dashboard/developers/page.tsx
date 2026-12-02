@@ -1,9 +1,5 @@
-import type { Metadata } from "next";
-import { ComingSoonPage } from "@/components/shared/coming-soon-page";
-
-export const metadata: Metadata = { title: "API & Webhooks" };
+import { DevelopersWorkspace } from "@/components/developers/developers-workspace";
 
 export default function DevelopersPage() {
-  return <ComingSoonPage path="/dashboard/developers" />;
+  return <DevelopersWorkspace />;
 }
-

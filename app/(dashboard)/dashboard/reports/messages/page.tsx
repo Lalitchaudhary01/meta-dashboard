@@ -1,9 +1,10 @@
 import type { Metadata } from "next";
-import { ComingSoonPage } from "@/components/shared/coming-soon-page";
+import { MessageReportsWorkspace } from "@/components/reports/message-reports-workspace";
 
-export const metadata: Metadata = { title: "Message Reports" };
+export const metadata: Metadata = {
+  title: "Message Reports",
+};
 
 export default function MessageReportsPage() {
-  return <ComingSoonPage path="/dashboard/reports/messages" />;
+  return <MessageReportsWorkspace />;
 }
-

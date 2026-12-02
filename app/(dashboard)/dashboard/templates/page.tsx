@@ -1,9 +1,11 @@
 import type { Metadata } from "next";
-import { ComingSoonPage } from "@/components/shared/coming-soon-page";
+import { TemplatesWorkspace } from "@/components/templates/templates-workspace";
 
-export const metadata: Metadata = { title: "Message Templates" };
+export const metadata: Metadata = {
+  title: "Message Templates",
+  description: "Create, organize and manage your WhatsApp message templates.",
+};
 
 export default function TemplatesPage() {
-  return <ComingSoonPage path="/dashboard/templates" />;
+  return <TemplatesWorkspace />;
 }
-

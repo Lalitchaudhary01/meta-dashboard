@@ -1,9 +1,11 @@
 import type { Metadata } from "next";
-import { ComingSoonPage } from "@/components/shared/coming-soon-page";
+import { ScheduledWorkspace } from "@/components/scheduled/scheduled-workspace";
 
-export const metadata: Metadata = { title: "Scheduled Messages" };
+export const metadata: Metadata = {
+  title: "Scheduled Messages",
+  description: "Plan and manage messages scheduled for future delivery.",
+};
 
 export default function ScheduledPage() {
-  return <ComingSoonPage path="/dashboard/scheduled" />;
+  return <ScheduledWorkspace />;
 }
-

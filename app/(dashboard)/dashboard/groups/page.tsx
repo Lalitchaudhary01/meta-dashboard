@@ -1,9 +1,12 @@
 import type { Metadata } from "next";
-import { ComingSoonPage } from "@/components/shared/coming-soon-page";
+import { GroupsWorkspace } from "@/components/groups/groups-workspace";
 
-export const metadata: Metadata = { title: "Contact Groups" };
+export const metadata: Metadata = {
+  title: "Contact Groups",
+  description:
+    "Organize contacts into targeted static groups and dynamic segments.",
+};
 
 export default function GroupsPage() {
-  return <ComingSoonPage path="/dashboard/groups" />;
+  return <GroupsWorkspace />;
 }
-

@@ -1,9 +1,10 @@
 import type { Metadata } from "next";
-import { ComingSoonPage } from "@/components/shared/coming-soon-page";
+import { TeamPerformanceWorkspace } from "@/components/reports/team-performance-workspace";
 
-export const metadata: Metadata = { title: "Team Performance" };
+export const metadata: Metadata = {
+  title: "Team Performance",
+};
 
 export default function TeamPerformancePage() {
-  return <ComingSoonPage path="/dashboard/reports/team" />;
+  return <TeamPerformanceWorkspace />;
 }
-

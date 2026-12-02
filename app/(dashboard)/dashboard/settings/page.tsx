@@ -1,9 +1,8 @@
 import type { Metadata } from "next";
-import { ComingSoonPage } from "@/components/shared/coming-soon-page";
+import { GeneralSettingsWorkspace } from "@/components/settings/general-settings-workspace";
 
 export const metadata: Metadata = { title: "General Settings" };
 
 export default function SettingsPage() {
-  return <ComingSoonPage path="/dashboard/settings" />;
+  return <GeneralSettingsWorkspace />;
 }
-

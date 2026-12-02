@@ -45,6 +45,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: Inbox,
         description:
           "Unified team inbox for real-time customer conversations and agent assignments.",
+        implemented: true,
       },
       {
         id: "contacts",
@@ -53,6 +54,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: Users,
         description:
           "Customer directory with opt-in status, tags, attributes, and conversation history.",
+        implemented: true,
       },
       {
         id: "groups",
@@ -61,6 +63,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: FolderKanban,
         description:
           "Audience segments and dynamic contact lists for targeted WhatsApp broadcasts.",
+        implemented: true,
       },
       {
         id: "campaigns",
@@ -69,6 +72,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: Megaphone,
         description:
           "Create, schedule, and monitor outbound WhatsApp broadcast campaigns.",
+        implemented: true,
       },
       {
         id: "templates",
@@ -77,6 +81,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: FileText,
         description:
           "Manage Meta-approved utility, marketing, and authentication message templates.",
+        implemented: true,
       },
       {
         id: "automation",
@@ -85,6 +90,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: Workflow,
         description:
           "Event-driven auto-replies, keyword routing, and customer journey workflows.",
+        implemented: true,
       },
       {
         id: "scheduled",
@@ -93,6 +99,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: CalendarClock,
         description:
           "Queued one-off and recurring dispatches awaiting delivery windows.",
+        implemented: true,
       },
     ],
   },
@@ -107,6 +114,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: BarChart3,
         description:
           "Deep-dive delivery funnels, read rates, and conversation volume trends.",
+        implemented: true,
       },
       {
         id: "campaign-reports",
@@ -115,6 +123,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: PieChart,
         description:
           "Per-campaign conversion, click-through, and cost breakdown reports.",
+        implemented: true,
       },
       {
         id: "message-reports",
@@ -123,6 +132,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: MessageSquareText,
         description:
           "Granular delivery receipts, failure diagnostics, and template throughput logs.",
+        implemented: true,
       },
       {
         id: "team-performance",
@@ -131,6 +141,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         icon: TrendingUp,
         description:
           "First-response time, resolution SLA, and agent workload metrics.",
+        implemented: true,
       },
     ],
   },
@@ -143,6 +154,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "Team Members",
         href: "/dashboard/team",
         icon: UserCog,
+        implemented: true,
         description:
           "Invite workspace agents, manage seat capacity, and assign inbox queues.",
       },
@@ -151,6 +163,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "Roles & Permissions",
         href: "/dashboard/roles",
         icon: ShieldCheck,
+        implemented: true,
         description:
           "Role-based access control policies for campaigns, billing, and customer PII.",
       },
@@ -159,6 +172,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "Activity Logs",
         href: "/dashboard/activity",
         icon: Activity,
+        implemented: true,
         description:
           "Auditable timeline of workspace configuration changes and user actions.",
       },
@@ -173,6 +187,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "WhatsApp Accounts",
         href: "/dashboard/channels/whatsapp",
         icon: Smartphone,
+        implemented: true,
         description:
           "Connect and verify official Meta WhatsApp Business Cloud API numbers.",
       },
@@ -181,6 +196,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "Integrations",
         href: "/dashboard/integrations",
         icon: Plug,
+        implemented: true,
         description:
           "Sync contacts and order events with Shopify, HubSpot, Stripe, and Zapier.",
       },
@@ -189,6 +205,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "API & Webhooks",
         href: "/dashboard/developers",
         icon: Webhook,
+        implemented: true,
         description:
           "Manage API keys, webhook endpoints, and delivery callback signatures.",
       },
@@ -203,6 +220,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "General Settings",
         href: "/dashboard/settings",
         icon: Settings,
+        implemented: true,
         description:
           "Workspace identity, timezone, business hours, and default messaging preferences.",
       },
@@ -211,6 +229,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "Notifications",
         href: "/dashboard/settings/notifications",
         icon: Bell,
+        implemented: true,
         description:
           "Configure alert routing for failed dispatches, approvals, and SLA breaches.",
       },
@@ -219,6 +238,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "Billing & Usage",
         href: "/dashboard/billing",
         icon: CreditCard,
+        implemented: true,
         description:
           "Subscription plan, Meta conversation tier usage, and payment invoices.",
       },
@@ -227,6 +247,7 @@ export const NAVIGATION_GROUPS: readonly NavGroupConfig[] = [
         label: "Security",
         href: "/dashboard/settings/security",
         icon: Shield,
+        implemented: true,
         description:
           "Two-factor enforcement, SSO configuration, and active session controls.",
       },
@@ -243,6 +264,22 @@ export function findNavItemByPath(pathname: string): NavItemConfig | undefined {
 }
 
 export function getBreadcrumbsForPath(pathname: string): BreadcrumbSegment[] {
+  if (pathname.startsWith("/dashboard/groups/")) {
+    return [
+      { label: "Dashboard", href: "/dashboard" },
+      { label: "Contact Groups", href: "/dashboard/groups" },
+      { label: "Group Details" },
+    ];
+  }
+
+  if (pathname.startsWith("/dashboard/campaigns/")) {
+    return [
+      { label: "Dashboard", href: "/dashboard" },
+      { label: "Campaigns", href: "/dashboard/campaigns" },
+      { label: "Campaign Details" },
+    ];
+  }
+
   const item = findNavItemByPath(pathname);
   if (!item || item.href === "/dashboard") {
     return [

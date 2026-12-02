@@ -4,11 +4,14 @@ import Link from "next/link";
 import {
   ChevronsUpDown,
   CreditCard,
+  LogIn,
   LogOut,
   Settings,
   Shield,
   User,
 } from "lucide-react";
+
+import { logoutAction } from "@/action/auth.action";
 import { Avatar } from "@/components/ui/avatar";
 import {
   DropdownMenu,
@@ -21,6 +24,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { DEMO_USER } from "@/lib/constants";
 import { cn } from "@/lib/utils";
+import { useWorkspaceSession } from "@/providers/workspace-session-provider";
 
 interface UserMenuProps {
   variant?: "sidebar" | "header";
@@ -33,6 +37,16 @@ export function UserMenu({
   isCollapsed = false,
   onNavigate,
 }: UserMenuProps) {
+  const session = useWorkspaceSession();
+  const displayUser = session.user
+    ? {
+        name: session.user.name,
+        email: session.user.email,
+        role: session.user.roleName,
+        initials: session.user.initials,
+      }
+    : DEMO_USER;
+
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -42,7 +56,7 @@ export function UserMenu({
             aria-label="Open user menu"
             className="flex items-center rounded-full p-0.5 transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
           >
-            <Avatar initials={DEMO_USER.initials} className="h-7 w-7 text-[11px]" />
+            <Avatar initials={displayUser.initials} className="h-7 w-7 text-[11px]" />
           </button>
         ) : (
           <button
@@ -54,17 +68,17 @@ export function UserMenu({
             )}
           >
             <Avatar
-              initials={DEMO_USER.initials}
+              initials={displayUser.initials}
               className="h-7 w-7 shrink-0 text-[11px]"
             />
             {!isCollapsed ? (
               <>
                 <div className="min-w-0 flex-1 leading-tight">
                   <p className="truncate text-[12.5px] font-medium text-foreground">
-                    {DEMO_USER.name}
+                    {displayUser.name}
                   </p>
                   <p className="truncate text-[11px] text-tertiary">
-                    {DEMO_USER.role}
+                    {session.organizationName ?? displayUser.role}
                   </p>
                 </div>
                 <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-tertiary" />
@@ -82,10 +96,14 @@ export function UserMenu({
         <DropdownMenuLabel className="font-normal">
           <div className="flex flex-col gap-0.5">
             <p className="text-xs font-semibold text-foreground">
-              {DEMO_USER.name}
+              {displayUser.name}
             </p>
-            <p className="text-[11px] text-muted-foreground">{DEMO_USER.email}</p>
-            <p className="text-[11px] font-medium text-primary">{DEMO_USER.role}</p>
+            <p className="text-[11px] text-muted-foreground">
+              {displayUser.email}
+            </p>
+            <p className="text-[11px] font-medium text-primary">
+              {displayUser.role}
+            </p>
           </div>
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
@@ -93,13 +111,13 @@ export function UserMenu({
           <DropdownMenuItem asChild className="text-[13px]">
             <Link href="/dashboard/settings" onClick={onNavigate}>
               <User className="h-3.5 w-3.5 text-muted-foreground" />
-              <span>Profile & Workspace</span>
+              <span>Profile &amp; Workspace</span>
             </Link>
           </DropdownMenuItem>
           <DropdownMenuItem asChild className="text-[13px]">
             <Link href="/dashboard/billing" onClick={onNavigate}>
               <CreditCard className="h-3.5 w-3.5 text-muted-foreground" />
-              <span>Billing & Usage</span>
+              <span>Billing &amp; Usage</span>
             </Link>
           </DropdownMenuItem>
           <DropdownMenuItem asChild className="text-[13px]">
@@ -116,10 +134,22 @@ export function UserMenu({
           </DropdownMenuItem>
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
-        <DropdownMenuItem disabled className="text-[13px] text-muted-foreground">
-          <LogOut className="h-3.5 w-3.5" />
-          <span>Sign out (Demo mode)</span>
-        </DropdownMenuItem>
+        {session.isDatabaseBacked ? (
+          <DropdownMenuItem
+            className="text-[13px] text-danger focus:text-danger"
+            onClick={() => void logoutAction()}
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            <span>Sign out</span>
+          </DropdownMenuItem>
+        ) : (
+          <DropdownMenuItem asChild className="text-[13px]">
+            <Link href="/login" onClick={onNavigate}>
+              <LogIn className="h-3.5 w-3.5 text-muted-foreground" />
+              <span>Sign in (PostgreSQL Auth)</span>
+            </Link>
+          </DropdownMenuItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

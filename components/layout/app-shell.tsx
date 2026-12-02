@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { Suspense, type ReactNode } from "react";
 import { AppHeader } from "@/components/layout/app-header";
 import { AppSidebar } from "@/components/layout/app-sidebar";
 import { MobileSidebar } from "@/components/layout/mobile-sidebar";
@@ -23,15 +23,29 @@ export function AppShell({ children }: AppShellProps) {
   return (
     <TooltipProvider delayDuration={120}>
       <div className="flex min-h-screen w-full bg-background text-foreground">
-        <AppSidebar
-          isCollapsed={isCollapsed}
-          onToggleCollapse={toggleCollapsed}
-        />
+        <Suspense
+          fallback={
+            <div className="hidden lg:block lg:w-[240px] shrink-0 border-r border-sidebar-border bg-sidebar" />
+          }
+        >
+          <AppSidebar
+            isCollapsed={isCollapsed}
+            onToggleCollapse={toggleCollapsed}
+          />
+        </Suspense>
 
-        <MobileSidebar open={isMobileOpen} onOpenChange={setMobileOpen} />
+        <Suspense fallback={null}>
+          <MobileSidebar open={isMobileOpen} onOpenChange={setMobileOpen} />
+        </Suspense>
 
         <div className="flex min-w-0 flex-1 flex-col">
-          <AppHeader onOpenMobileMenu={openMobile} />
+          <Suspense
+            fallback={
+              <div className="h-14 shrink-0 border-b border-border bg-card" />
+            }
+          >
+            <AppHeader onOpenMobileMenu={openMobile} />
+          </Suspense>
           <main className="flex-1 px-4 py-5 sm:px-6 lg:px-7">
             <div className="mx-auto w-full max-w-[1380px]">{children}</div>
           </main>
