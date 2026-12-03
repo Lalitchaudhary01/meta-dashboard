@@ -4,6 +4,7 @@ import type { CampaignRecipientStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { sendWhatsAppTemplateMessage } from "@/server/integrations/whatsapp";
 import { enqueueIdempotentJob, isRedisConfigured, QUEUE_NAMES } from "@/server/queue";
+import { dispatchWorkflowTriggerEvent } from "@/server/queue/workflow-execution.service";
 
 /**
  * Pure monotonic status guard for campaign recipient webhook/worker transitions.
@@ -123,6 +124,10 @@ export async function recalculateCampaignAnalyticsAndState(
     ) {
       const nextStatus =
         sentCount === 0 && failedCount > 0 ? "FAILED" : "COMPLETED";
+      const campaignMeta = await prisma.campaign.findUnique({
+        where: { id: campaignId },
+        select: { organizationId: true },
+      });
       await prisma.$transaction([
         prisma.campaign.update({
           where: { id: campaignId },
@@ -142,6 +147,14 @@ export async function recalculateCampaignAnalyticsAndState(
           },
         }),
       ]);
+      if (nextStatus === "COMPLETED" && campaignMeta) {
+        void dispatchWorkflowTriggerEvent({
+          organizationId: campaignMeta.organizationId,
+          triggerType: "CAMPAIGN_COMPLETED",
+          triggerEventId: `cmp:${campaignId}:completed`,
+          campaignId,
+        }).catch(() => {});
+      }
     }
   }
 

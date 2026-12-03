@@ -821,9 +821,8 @@ export const INITIAL_SCHEDULED_MESSAGES: readonly ScheduledMessage[] = [
 ];
 
 // --- Analytics & Reports Demo Datasets ---
-export const ANALYTICS_KPIS_BY_RANGE: Record<
-  AnalyticsRangePreset,
-  readonly AnalyticsKpiMetric[]
+export const ANALYTICS_KPIS_BY_RANGE: Partial<
+  Record<AnalyticsRangePreset, readonly AnalyticsKpiMetric[]>
 > = {
   today: [
     {
@@ -1077,9 +1076,8 @@ export const ANALYTICS_KPIS_BY_RANGE: Record<
   ],
 };
 
-export const ANALYTICS_DAILY_VOLUME: Record<
-  AnalyticsRangePreset,
-  readonly DailyVolumePoint[]
+export const ANALYTICS_DAILY_VOLUME: Partial<
+  Record<AnalyticsRangePreset, readonly DailyVolumePoint[]>
 > = {
   today: [
     { date: "08:00", sent: 210, delivered: 198, read: 162, failed: 1, incoming: 95, outgoing: 210 },

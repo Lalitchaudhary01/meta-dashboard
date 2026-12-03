@@ -1,3 +1,4 @@
+import { formatUtcInTimezone } from "@/features/scheduled-messages/services/timezone.helpers";
 import { prisma } from "@/lib/prisma";
 import type {
   ApiRequestLog,
@@ -496,12 +497,24 @@ export async function loadScheduledMessagesForOrg(
   });
 
   return rows.map((sm) => {
-    const iso = sm.scheduledAt.toISOString();
+    const localParts = formatUtcInTimezone(sm.scheduledAt, sm.timezone);
+    const statusMap: Record<string, ScheduledMessage["status"]> = {
+      DRAFT: "Draft",
+      SCHEDULED: "Scheduled",
+      QUEUED: "Queued",
+      PROCESSING: "Processing",
+      SENT: "Sent",
+      DELIVERED: "Delivered",
+      READ: "Read",
+      FAILED: "Failed",
+      CANCELLED: "Cancelled",
+    };
     return {
       id: sm.id,
       recipientType: sm.groupId ? "group" : "contact",
       contactId: sm.contactId ?? undefined,
       groupId: sm.groupId ?? undefined,
+      whatsappAccountId: sm.whatsappAccountId ?? undefined,
       recipientName:
         sm.contact?.fullName ?? sm.group?.name ?? "Selected Recipient",
       phoneNumber: sm.contact?.normalizedPhoneNumber ?? "Group Batch",
@@ -511,17 +524,13 @@ export async function loadScheduledMessagesForOrg(
       templateName: sm.template?.name,
       variableMappings: (sm.variableMappings ?? {}) as Record<string, string>,
       messagePreview: sm.content,
-      scheduledDate: iso.slice(0, 10),
-      scheduledTime: iso.slice(11, 16),
+      scheduledDate: localParts.date,
+      scheduledTime: localParts.time,
       timezone: sm.timezone,
-      status:
-        sm.status === "SENT"
-          ? "Sent"
-          : sm.status === "FAILED"
-            ? "Failed"
-            : sm.status === "CANCELLED"
-              ? "Cancelled"
-              : "Upcoming",
+      status: statusMap[sm.status] ?? "Upcoming",
+      metaMessageId: sm.metaMessageId ?? undefined,
+      errorMessage: sm.errorMessage ?? undefined,
+      attemptCount: sm.attemptCount,
       createdBy: sm.createdBy?.name ?? "Workspace Member",
       internalNotes: sm.internalNotes ?? "",
       activities: [],

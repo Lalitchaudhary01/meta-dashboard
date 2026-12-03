@@ -114,8 +114,14 @@ export interface WorkflowTemplatePreset {
 
 // --- Scheduled Messages ---
 export type ScheduledMessageStatus =
+  | "Draft"
   | "Upcoming"
+  | "Scheduled"
+  | "Queued"
+  | "Processing"
   | "Sent"
+  | "Delivered"
+  | "Read"
   | "Failed"
   | "Cancelled";
 
@@ -131,6 +137,7 @@ export interface ScheduledMessage {
   recipientType: "contact" | "group";
   contactId?: string;
   groupId?: string;
+  whatsappAccountId?: string;
   recipientName: string;
   phoneNumber: string;
   messageType: "Template" | "Session Reply";
@@ -142,6 +149,9 @@ export interface ScheduledMessage {
   scheduledTime: string; // HH:mm
   timezone: string;
   status: ScheduledMessageStatus;
+  metaMessageId?: string;
+  errorMessage?: string;
+  attemptCount?: number;
   createdBy: string;
   internalNotes: string;
   activities: ScheduledMessageActivity[];
@@ -150,8 +160,11 @@ export interface ScheduledMessage {
 // --- Analytics & Reports ---
 export type AnalyticsRangePreset =
   | "today"
+  | "yesterday"
   | "last_7_days"
   | "last_30_days"
+  | "this_month"
+  | "last_month"
   | "last_90_days"
   | "custom";
 

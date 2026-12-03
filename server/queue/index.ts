@@ -10,6 +10,7 @@ export const QUEUE_NAMES = {
   MESSAGE_STATUS: "connectflow-message-status-updates",
   CONTACT_IMPORTS: "connectflow-contact-imports",
   WORKFLOWS: "connectflow-workflow-execution",
+  WORKFLOW_STEPS: "connectflow-workflow-steps",
 } as const;
 
 export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];

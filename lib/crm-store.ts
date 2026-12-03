@@ -31,10 +31,8 @@ import {
   updateNotificationPreferencesAction,
 } from "@/features/notifications/actions/notification.action";
 import { createRoleAction, updateRolePermissionsAction } from "@/features/roles-permissions/actions/role.action";
-import {
-  cancelScheduledMessageAction,
-  createScheduledMessageAction,
-} from "@/features/scheduled-messages/actions/scheduled-message.action";
+import { cancelScheduledMessageAction } from "@/features/scheduled-messages/actions/cancel-scheduled-message.action";
+import { createScheduledMessageAction } from "@/features/scheduled-messages/actions/create-scheduled-message.action";
 import {
   disableTwoFactorAction,
   enableTwoFactorAction,
@@ -60,11 +58,11 @@ import { createTemplateAction } from "@/features/templates/actions/create-templa
 import { deleteTemplateAction } from "@/features/templates/actions/delete-template.action";
 import { duplicateTemplateAction } from "@/features/templates/actions/duplicate-template.action";
 import { updateTemplateAction } from "@/features/templates/actions/update-template.action";
-import {
-  createWorkflowAction,
-  saveWorkflowNodesAction,
-  updateWorkflowStatusAction,
-} from "@/features/automation/actions/workflow.action";
+import { activateWorkflowAction } from "@/features/automation/actions/activate-workflow.action";
+import { createWorkflowAction } from "@/features/automation/actions/create-workflow.action";
+import { deactivateWorkflowAction } from "@/features/automation/actions/deactivate-workflow.action";
+import { deleteWorkflowAction } from "@/features/automation/actions/delete-workflow.action";
+import { updateWorkflowAction } from "@/features/automation/actions/update-workflow.action";
 import { createApiKeyAction, revokeApiKeyAction } from "@/features/api-webhooks/actions/api-key.action";
 import {
   updateBillingProfileAction,
@@ -1239,7 +1237,8 @@ export const crmActions = {
       createWorkflowAction({
         name: input.name,
         description: input.description,
-        triggerLabel: input.triggerLabel,
+        triggerType: input.triggerLabel,
+        nodes: input.nodes,
       })
     );
     return created;
@@ -1252,10 +1251,16 @@ export const crmActions = {
         wf.id === id ? { ...wf, ...patch, updatedAt: todayIsoDate() } : wf
       ),
     }));
-    if (patch.nodes) {
-      const nodes = patch.nodes;
+    if (patch.nodes || patch.name || patch.description) {
       dispatchToServer(() =>
-        saveWorkflowNodesAction({ workflowId: id, nodes })
+        updateWorkflowAction({
+          workflowId: id,
+          ...(patch.name ? { name: patch.name } : {}),
+          ...(patch.description !== undefined
+            ? { description: patch.description }
+            : {}),
+          ...(patch.nodes ? { nodes: patch.nodes } : {}),
+        })
       );
     }
   },
@@ -1270,11 +1275,10 @@ export const crmActions = {
         return { ...wf, status: nextStatus, updatedAt: todayIsoDate() };
       }),
     }));
-    if (nextStatus !== null) {
-      const statusToSend = nextStatus === "Active" ? "ACTIVE" : "PAUSED";
-      dispatchToServer(() =>
-        updateWorkflowStatusAction({ workflowId: id, status: statusToSend })
-      );
+    if (nextStatus === "Active") {
+      dispatchToServer(() => activateWorkflowAction({ workflowId: id }));
+    } else if (nextStatus === "Paused") {
+      dispatchToServer(() => deactivateWorkflowAction({ workflowId: id }));
     }
     return nextStatus;
   },
@@ -1317,6 +1321,7 @@ export const crmActions = {
       ...prev,
       workflows: prev.workflows.filter((w) => w.id !== id),
     }));
+    dispatchToServer(() => deleteWorkflowAction({ workflowId: id }));
   },
 
   // --- Scheduled Messages ---
@@ -1343,22 +1348,23 @@ export const crmActions = {
       ...prev,
       scheduledMessages: [created, ...prev.scheduledMessages],
     }));
-    dispatchToServer(() =>
-      createScheduledMessageAction({
-        recipientType: input.recipientType,
-        contactId: input.contactId ?? "",
-        groupId: input.groupId ?? "",
-        messageType: input.messageType,
-        templateId: input.templateId ?? "",
-        customBody: input.messagePreview,
-        scheduleMode: "later",
-        scheduledDate: input.scheduledDate,
-        scheduledTime: input.scheduledTime,
-        timezone: input.timezone,
-        internalNotes: input.internalNotes,
-        variableMappings: input.variableMappings,
-      })
-    );
+    if (input.contactId) {
+      dispatchToServer(() =>
+        createScheduledMessageAction({
+          whatsappAccountId: input.whatsappAccountId ?? null,
+          contactId: input.contactId,
+          messageType:
+            input.messageType === "Template" ? "TEMPLATE" : "SESSION_REPLY",
+          templateId: input.templateId ?? null,
+          content: input.messagePreview,
+          variableMappings: input.variableMappings,
+          scheduledDate: input.scheduledDate,
+          scheduledTime: input.scheduledTime,
+          timezone: input.timezone,
+          internalNotes: input.internalNotes,
+        })
+      );
+    }
     return created;
   },
 

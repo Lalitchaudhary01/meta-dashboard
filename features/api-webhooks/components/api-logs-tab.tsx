@@ -32,6 +32,12 @@ function matchesRange(dateIso: string, range: AnalyticsRangeSelection): boolean 
   switch (range.preset) {
     case "today":
       return dateIso === REFERENCE_TODAY;
+    case "yesterday":
+      return dateIso === subtractDaysIso(REFERENCE_TODAY, 1);
+    case "this_month":
+      return dateIso >= `${REFERENCE_TODAY.slice(0, 7)}-01`;
+    case "last_month":
+      return dateIso >= subtractDaysIso(REFERENCE_TODAY, 60);
     case "last_7_days":
       return dateIso >= subtractDaysIso(REFERENCE_TODAY, 6);
     case "last_30_days":

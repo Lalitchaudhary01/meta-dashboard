@@ -20,9 +20,11 @@ import type {
 
 const OPTIONS: ReadonlyArray<{ value: AnalyticsRangePreset; label: string }> = [
   { value: "today", label: "Today" },
+  { value: "yesterday", label: "Yesterday" },
   { value: "last_7_days", label: "Last 7 Days" },
   { value: "last_30_days", label: "Last 30 Days" },
-  { value: "last_90_days", label: "Last 90 Days" },
+  { value: "this_month", label: "This Month" },
+  { value: "last_month", label: "Last Month" },
   { value: "custom", label: "Custom Date Range" },
 ];
 

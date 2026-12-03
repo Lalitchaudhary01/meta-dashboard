@@ -1,11 +1,13 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import {
   CheckCircle2,
   Clock,
   Inbox,
+  RefreshCw,
   Timer,
+  UserX,
   Users,
 } from "lucide-react";
 import {
@@ -24,18 +26,22 @@ import { ChartCard } from "@/components/shared/chart-card";
 import { ChartTooltip } from "@/components/shared/chart-tooltip";
 import { ContactAvatar } from "@/components/shared/contact-avatar";
 import { DataTable, type DataTableColumn } from "@/components/shared/data-table";
+import { EmptyState } from "@/components/shared/empty-state";
 import { ExportButton } from "@/components/shared/export-button";
 import { PageHeader } from "@/components/shared/page-header";
 import { StatsCard } from "@/components/shared/stats-card";
 import { StatusBadge } from "@/components/shared/status-badge";
+import { Button } from "@/components/ui/button";
 import { useHydrated } from "@/hooks/use-hydrated";
 import { useToast } from "@/providers/toast-provider";
-import { getAnalyticsSnapshot } from "@/features/analytics";
-import { triggerCsvDownload } from "@/lib/utils";
-import type {
-  AgentPerformanceMetric,
-  AnalyticsRangeSelection,
-} from "@/types/modules";
+import { cn, formatNumber } from "@/lib/utils";
+import type { AnalyticsRangeSelection } from "@/types/modules";
+import {
+  exportReportAction,
+  triggerAnalyticsDownload,
+  useTeamPerformanceAnalytics,
+  type AgentPerformanceRowDTO,
+} from "@/features/analytics";
 
 export function TeamPerformanceWorkspace() {
   const mounted = useHydrated();
@@ -44,27 +50,42 @@ export function TeamPerformanceWorkspace() {
   const [range, setRange] = useState<AnalyticsRangeSelection>({
     preset: "last_30_days",
   });
+  const [exporting, setExporting] = useState(false);
 
-  const snapshot = useMemo(() => getAnalyticsSnapshot(range), [range]);
+  const { data, loading, error, refresh } = useTeamPerformanceAnalytics(range);
 
-  const totals = useMemo(() => {
-    const assigned = snapshot.agents.reduce((s, a) => s + a.assigned, 0);
-    const resolved = snapshot.agents.reduce((s, a) => s + a.resolved, 0);
-    const open = snapshot.agents.reduce((s, a) => s + a.open, 0);
-    const pending = snapshot.agents.reduce((s, a) => s + a.pending, 0);
-    const avgResponse =
-      snapshot.agents.reduce((s, a) => s + a.avgResponseMinutes, 0) /
-      snapshot.agents.length;
-    return {
-      assigned,
-      resolved,
-      open,
-      pending,
-      avgResponse: avgResponse.toFixed(1),
-    };
-  }, [snapshot.agents]);
+  async function handleExport(format: "csv" | "excel") {
+    setExporting(true);
+    try {
+      const res = await exportReportAction({
+        reportType: "TEAM",
+        format,
+        preset: range.preset,
+        custom: range.custom,
+      });
+      if (res.success && res.data) {
+        triggerAnalyticsDownload(
+          res.data.fileName,
+          res.data.mimeType,
+          res.data.content
+        );
+        toast({
+          title: `Team report exported (${res.data.rowCount} agents)`,
+          tone: "success",
+        });
+      } else {
+        toast({
+          title: "Export failed",
+          description: res.error ?? "Unable to export team performance report.",
+          tone: "danger",
+        });
+      }
+    } finally {
+      setExporting(false);
+    }
+  }
 
-  const columns: DataTableColumn<AgentPerformanceMetric>[] = [
+  const columns: DataTableColumn<AgentPerformanceRowDTO>[] = [
     {
       id: "name",
       header: "Team Member",
@@ -73,7 +94,7 @@ export function TeamPerformanceWorkspace() {
           <ContactAvatar name={a.name} size="sm" />
           <div>
             <p className="font-medium text-foreground">{a.name}</p>
-            <p className="text-[11px] text-tertiary">{a.role}</p>
+            <p className="text-[11px] text-tertiary">{a.roleName}</p>
           </div>
         </div>
       ),
@@ -82,225 +103,306 @@ export function TeamPerformanceWorkspace() {
       id: "assigned",
       header: "Assigned",
       align: "right",
-      render: (a) => a.assigned,
+      render: (a) => formatNumber(a.assignedConversations),
     },
     {
       id: "resolved",
       header: "Resolved",
       align: "right",
-      render: (a) => a.resolved,
+      render: (a) => formatNumber(a.resolvedConversations),
     },
     {
       id: "open",
       header: "Open",
       align: "right",
-      render: (a) => a.open,
+      render: (a) => formatNumber(a.openConversations),
     },
     {
-      id: "pending",
-      header: "Pending",
+      id: "messages",
+      header: "Outbound Messages",
       align: "right",
-      render: (a) => a.pending,
+      render: (a) => formatNumber(a.outboundMessagesSent),
     },
     {
       id: "avgResponse",
       header: "Avg. Response",
       align: "right",
-      render: (a) => `${a.avgResponseMinutes.toFixed(1)} min`,
+      render: (a) =>
+        a.avgResponseMinutes !== null ? `${a.avgResponseMinutes} min` : "N/A",
     },
     {
       id: "rate",
       header: "Resolution Rate",
       align: "right",
       render: (a) => (
-        <StatusBadge label={`${a.resolutionRate.toFixed(1)}%`} tone="success" />
+        <StatusBadge
+          label={`${a.resolutionRate.toFixed(1)}%`}
+          tone={a.resolutionRate >= 70 ? "success" : "info"}
+        />
       ),
     },
   ];
 
-  function handleExport() {
-    const header = "Agent,Role,Assigned,Resolved,Open,Pending,AvgResponseMin,ResolutionRate";
-    const lines = snapshot.agents.map(
-      (a) =>
-        `"${a.name}","${a.role}",${a.assigned},${a.resolved},${a.open},${a.pending},${a.avgResponseMinutes},${a.resolutionRate}`
-    );
-    triggerCsvDownload(
-      "connectflow-team-performance-demo.csv",
-      [header, ...lines].join("\n")
-    );
-    toast({ title: "Team performance CSV exported", tone: "success" });
-  }
-
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Team Performance"
-        description="First-response time, resolution SLA, and agent workload metrics (demonstration data)."
+        title="Conversation & Team Performance"
+        description="First-response latency, resolution SLAs, unassigned queue load, and per-agent workload."
         badge={
           <span className="inline-flex items-center rounded-md bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-            Demo Information Only
+            {data ? `Timezone: ${data.bounds.timezone}` : "Team SLA Analytics"}
           </span>
         }
         actions={
           <>
             <AnalyticsRangePicker value={range} onChange={setRange} />
-            <ExportButton label="Export Report" onExport={handleExport} />
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={refresh}
+              disabled={loading}
+              className="h-8 gap-1.5 text-xs"
+            >
+              <RefreshCw
+                className={cn(
+                  "h-3.5 w-3.5 text-tertiary",
+                  loading && "animate-spin text-primary"
+                )}
+              />
+              <span>Refresh</span>
+            </Button>
+            <ExportButton
+              label="Export CSV"
+              disabled={exporting}
+              onExport={() => handleExport("csv")}
+            />
+            <ExportButton
+              label="Export Excel"
+              disabled={exporting}
+              onExport={() => handleExport("excel")}
+            />
           </>
         }
       />
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        <StatsCard
-          label="Assigned Conversations"
-          value={totals.assigned}
-          helperText="Across 4 demo agents"
-          icon={Users}
-        />
-        <StatsCard
-          label="Resolved"
-          value={totals.resolved}
-          helperText="Closed within SLA"
-          icon={CheckCircle2}
-          tone="success"
-        />
-        <StatsCard
-          label="Avg. Response Time"
-          value={`${totals.avgResponse}m`}
-          helperText="First customer reply"
-          icon={Timer}
-          tone="success"
-        />
-        <StatsCard
-          label="Open Conversations"
-          value={totals.open}
-          helperText="Active inbox queues"
-          icon={Inbox}
-        />
-        <StatsCard
-          label="Pending Follow-up"
-          value={totals.pending}
-          helperText="Awaiting customer reply"
-          icon={Clock}
-          tone="warning"
-        />
-      </div>
-
-      {/* Charts */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ChartCard
-          title="Conversation Assignment Distribution"
-          description="Assigned vs resolved workload by team member (demo metrics)."
-        >
-          <div className="h-[240px] w-full">
-            {mounted ? (
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart
-                  data={[...snapshot.agents]}
-                  margin={{ top: 6, right: 6, left: -16, bottom: 0 }}
-                >
-                  <CartesianGrid
-                    strokeDasharray="2 4"
-                    vertical={false}
-                    stroke="var(--chart-grid)"
-                  />
-                  <XAxis
-                    dataKey="name"
-                    axisLine={false}
-                    tickLine={false}
-                    tick={{ fontSize: 11, fill: "var(--text-tertiary)" }}
-                  />
-                  <YAxis
-                    axisLine={false}
-                    tickLine={false}
-                    tick={{ fontSize: 11, fill: "var(--text-tertiary)" }}
-                  />
-                  <Tooltip content={<ChartTooltip />} />
-                  <Bar
-                    dataKey="assigned"
-                    name="Assigned"
-                    fill="var(--chart-delivered)"
-                    radius={[4, 4, 0, 0]}
-                  />
-                  <Bar
-                    dataKey="resolved"
-                    name="Resolved"
-                    fill="var(--chart-sent)"
-                    radius={[4, 4, 0, 0]}
-                  />
-                </BarChart>
-              </ResponsiveContainer>
-            ) : null}
-          </div>
-        </ChartCard>
-
-        <ChartCard
-          title="Resolution Trends"
-          description="Daily opened vs resolved customer conversations."
-        >
-          <div className="h-[240px] w-full">
-            {mounted ? (
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart
-                  data={[...snapshot.resolutionTrends]}
-                  margin={{ top: 6, right: 6, left: -16, bottom: 0 }}
-                >
-                  <CartesianGrid
-                    strokeDasharray="2 4"
-                    vertical={false}
-                    stroke="var(--chart-grid)"
-                  />
-                  <XAxis
-                    dataKey="date"
-                    axisLine={false}
-                    tickLine={false}
-                    tick={{ fontSize: 11, fill: "var(--text-tertiary)" }}
-                  />
-                  <YAxis
-                    axisLine={false}
-                    tickLine={false}
-                    tick={{ fontSize: 11, fill: "var(--text-tertiary)" }}
-                  />
-                  <Tooltip content={<ChartTooltip />} />
-                  <Area
-                    type="monotone"
-                    dataKey="resolved"
-                    name="Resolved"
-                    stroke="var(--chart-sent)"
-                    strokeWidth={1.75}
-                    fill="var(--chart-sent)"
-                    fillOpacity={0.09}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="opened"
-                    name="Opened"
-                    stroke="var(--chart-delivered)"
-                    strokeWidth={1.75}
-                    fill="transparent"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            ) : null}
-          </div>
-        </ChartCard>
-      </div>
-
-      {/* Agent Table */}
-      <ChartCard
-        title="Team Member Performance (Demo)"
-        description="Demonstration metrics for workspace inbox capacity planning."
-      >
-        <div className="-mx-5 -mb-5">
-          <DataTable
-            rows={snapshot.agents}
-            columns={columns}
-            getRowId={(a) => a.id}
-            ariaLabel="Team member performance table"
-          />
+      {error ? (
+        <div className="rounded-lg border border-danger/40 bg-danger/10 p-4 text-xs text-danger">
+          {error}
         </div>
-      </ChartCard>
+      ) : null}
+
+      {loading && !data ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <div
+              key={i}
+              className="h-24 animate-pulse rounded-[10px] border border-border bg-card/60"
+            />
+          ))}
+        </div>
+      ) : data ? (
+        <>
+          <div className="rounded-lg border border-border bg-card/70 px-4 py-2.5 text-[11.5px] text-muted-foreground">
+            <strong className="text-foreground">Calculation Method:</strong>{" "}
+            {data.responseTimeMethod}
+          </div>
+
+          {/* KPI Cards */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
+            <StatsCard
+              label="Total Conversations"
+              value={data.conversationSummary.totalConversations}
+              helperText={`${data.agents.length} active members`}
+              icon={Users}
+            />
+            <StatsCard
+              label="Open Conversations"
+              value={data.conversationSummary.openConversations}
+              helperText="Active queues"
+              icon={Inbox}
+            />
+            <StatsCard
+              label="Closed / Resolved"
+              value={
+                data.conversationSummary.closedConversations +
+                data.conversationSummary.archivedConversations
+              }
+              helperText="Closed or archived"
+              icon={CheckCircle2}
+              tone="success"
+            />
+            <StatsCard
+              label="Unassigned Queue"
+              value={data.conversationSummary.unassignedConversations}
+              helperText="Awaiting agent claim"
+              icon={UserX}
+              tone={
+                data.conversationSummary.unassignedConversations > 0
+                  ? "warning"
+                  : "default"
+              }
+            />
+            <StatsCard
+              label="Avg. Response Time"
+              value={
+                data.conversationSummary.avgResponseMinutes !== null
+                  ? `${data.conversationSummary.avgResponseMinutes}m`
+                  : "N/A"
+              }
+              helperText={
+                data.conversationSummary.measuredResponseSamples > 0
+                  ? `${data.conversationSummary.measuredResponseSamples} measured pairs`
+                  : "Insufficient timestamp pairs"
+              }
+              icon={Timer}
+              tone="success"
+            />
+            <StatsCard
+              label="Avg. Resolution Time"
+              value={
+                data.conversationSummary.avgResolutionMinutes !== null
+                  ? `${data.conversationSummary.avgResolutionMinutes}m`
+                  : "N/A"
+              }
+              helperText={
+                data.conversationSummary.measuredResolutionSamples > 0
+                  ? `${data.conversationSummary.measuredResolutionSamples} closed threads`
+                  : "No closed threads in range"
+              }
+              icon={Clock}
+            />
+          </div>
+
+          {/* Charts */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <ChartCard
+              title="Conversations by Assigned Agent"
+              description="Assigned vs resolved workload by active workspace member."
+            >
+              <div className="h-[240px] w-full">
+                {mounted ? (
+                  data.agents.length === 0 ? (
+                    <EmptyState
+                      icon={Users}
+                      title="No active team members"
+                      description="Invite agents or assign inbox threads to view workload breakdown."
+                    />
+                  ) : (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart
+                        data={data.agents}
+                        margin={{ top: 6, right: 6, left: -16, bottom: 0 }}
+                      >
+                        <CartesianGrid
+                          strokeDasharray="2 4"
+                          vertical={false}
+                          stroke="var(--chart-grid)"
+                        />
+                        <XAxis
+                          dataKey="name"
+                          axisLine={false}
+                          tickLine={false}
+                          tick={{ fontSize: 11, fill: "var(--text-tertiary)" }}
+                        />
+                        <YAxis
+                          axisLine={false}
+                          tickLine={false}
+                          tick={{ fontSize: 11, fill: "var(--text-tertiary)" }}
+                        />
+                        <Tooltip content={<ChartTooltip />} />
+                        <Bar
+                          dataKey="assignedConversations"
+                          name="Assigned"
+                          fill="var(--chart-delivered)"
+                          radius={[4, 4, 0, 0]}
+                        />
+                        <Bar
+                          dataKey="resolvedConversations"
+                          name="Resolved"
+                          fill="var(--chart-sent)"
+                          radius={[4, 4, 0, 0]}
+                        />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  )
+                ) : null}
+              </div>
+            </ChartCard>
+
+            <ChartCard
+              title="Conversation Opened vs Resolved Trend"
+              description={`Daily inbox intake and closures (${data.bounds.label}).`}
+            >
+              <div className="h-[240px] w-full">
+                {mounted ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart
+                      data={data.resolutionTrend}
+                      margin={{ top: 6, right: 6, left: -16, bottom: 0 }}
+                    >
+                      <CartesianGrid
+                        strokeDasharray="2 4"
+                        vertical={false}
+                        stroke="var(--chart-grid)"
+                      />
+                      <XAxis
+                        dataKey="date"
+                        axisLine={false}
+                        tickLine={false}
+                        tick={{ fontSize: 11, fill: "var(--text-tertiary)" }}
+                      />
+                      <YAxis
+                        axisLine={false}
+                        tickLine={false}
+                        tick={{ fontSize: 11, fill: "var(--text-tertiary)" }}
+                      />
+                      <Tooltip content={<ChartTooltip />} />
+                      <Area
+                        type="monotone"
+                        dataKey="resolved"
+                        name="Resolved"
+                        stroke="var(--chart-sent)"
+                        strokeWidth={1.75}
+                        fill="var(--chart-sent)"
+                        fillOpacity={0.09}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="opened"
+                        name="Opened"
+                        stroke="var(--chart-delivered)"
+                        strokeWidth={1.75}
+                        fill="transparent"
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                ) : null}
+              </div>
+            </ChartCard>
+          </div>
+
+          {/* Agent Table */}
+          <ChartCard
+            title="Agent Performance Table"
+            description="Conversation volume, outbound replies, first-response SLA, and resolution rate."
+          >
+            <div className="-mx-5 -mb-5">
+              <DataTable
+                rows={data.agents}
+                columns={columns}
+                getRowId={(a) => a.agentId}
+                ariaLabel="Team member performance table"
+                emptyState={
+                  <EmptyState
+                    title="No agent metrics available"
+                    description="Assign conversations and respond to inbound messages to populate SLA data."
+                  />
+                }
+              />
+            </div>
+          </ChartCard>
+        </>
+      ) : null}
     </div>
   );
 }
-

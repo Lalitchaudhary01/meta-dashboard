@@ -219,10 +219,14 @@ enum ScheduledMessageType {
 }
 
 enum ScheduledMessageStatus {
+  DRAFT
   PENDING
+  SCHEDULED
   QUEUED
   PROCESSING
   SENT
+  DELIVERED
+  READ
   FAILED
   CANCELLED
 }
@@ -243,6 +247,9 @@ enum WorkflowNodeKind {
 
 enum WorkflowExecutionStatus {
   RUNNING
+  WAITING
+  PAUSED
+  CANCELLED
   SUCCESS
   FAILED
   SKIPPED
@@ -653,6 +660,7 @@ model Contact {
 
   @@unique([organizationId, normalizedPhoneNumber])
   @@index([organizationId, deletedAt, status])
+  @@index([organizationId, deletedAt, createdAt])
   @@index([organizationId, fullName])
   @@index([organizationId, email])
 }
@@ -917,6 +925,7 @@ model Conversation {
   internalNotes   InternalNote[]
 
   @@index([organizationId, status, lastMessageAt])
+  @@index([organizationId, createdAt])
   @@index([organizationId, assignedToId])
   @@index([contactId])
 }
@@ -954,6 +963,8 @@ model Message {
 
   @@unique([organizationId, metaMessageId])
   @@index([conversationId, createdAt])
+  @@index([organizationId, createdAt])
+  @@index([organizationId, type, createdAt])
   @@index([organizationId, direction, status, createdAt])
 }
 
@@ -1024,6 +1035,7 @@ model MessageStatusEvent {
   message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
 
   @@index([messageId, createdAt])
+  @@index([messageId, status, createdAt])
 }
 
 // ============================================================================
@@ -1166,6 +1178,7 @@ model CampaignRecipient {
 
   @@unique([campaignId, contactId])
   @@index([campaignId, status])
+  @@index([campaignId, sentAt])
   @@index([metaMessageId])
 }
 
@@ -1212,7 +1225,15 @@ model ScheduledMessage {
   status            ScheduledMessageStatus @default(PENDING)
   idempotencyKey    String?                @unique
   internalNotes     String?
+  metaMessageId     String?
+  errorCode         String?
+  attemptCount      Int                    @default(0)
   processedAt       DateTime?
+  sentAt            DateTime?
+  deliveredAt       DateTime?
+  readAt            DateTime?
+  failedAt          DateTime?
+  cancelledAt       DateTime?
   errorMessage      String?
   createdById       String?                @db.Uuid
   createdAt         DateTime               @default(now())
@@ -1227,6 +1248,7 @@ model ScheduledMessage {
   recipients      ScheduledMessageRecipient[]
 
   @@index([organizationId, status, scheduledAt])
+  @@index([metaMessageId])
 }
 
 model ScheduledMessageRecipient {
@@ -1236,12 +1258,17 @@ model ScheduledMessageRecipient {
   status             MessageStatus @default(QUEUED)
   metaMessageId      String?
   sentAt             DateTime?
+  deliveredAt        DateTime?
+  readAt             DateTime?
+  failedAt           DateTime?
+  errorCode          String?
   errorMessage       String?
 
   scheduledMessage ScheduledMessage @relation(fields: [scheduledMessageId], references: [id], onDelete: Cascade)
   contact          Contact          @relation(fields: [contactId], references: [id], onDelete: Cascade)
 
   @@unique([scheduledMessageId, contactId])
+  @@index([metaMessageId])
 }
 
 // ============================================================================
@@ -1304,18 +1331,27 @@ model WorkflowConnection {
 }
 
 model WorkflowExecution {
-  id           String                  @id @default(uuid()) @db.Uuid
-  workflowId   String                  @db.Uuid
-  contactId    String?                 @db.Uuid
-  status       WorkflowExecutionStatus @default(RUNNING)
-  startedAt    DateTime                @default(now())
-  completedAt  DateTime?
-  errorMessage String?
+  id               String                  @id @default(uuid()) @db.Uuid
+  organizationId   String?                 @db.Uuid
+  workflowId       String                  @db.Uuid
+  contactId        String?                 @db.Uuid
+  triggerType      String?
+  triggerEventId   String?
+  status           WorkflowExecutionStatus @default(RUNNING)
+  depth            Int                     @default(0)
+  currentStepIndex Int                     @default(0)
+  context          Json                    @default("{}")
+  isDryRun         Boolean                 @default(false)
+  startedAt        DateTime                @default(now())
+  completedAt      DateTime?
+  errorMessage     String?
 
   workflow Workflow                @relation(fields: [workflowId], references: [id], onDelete: Cascade)
   contact  Contact?                @relation(fields: [contactId], references: [id], onDelete: SetNull)
   steps    WorkflowExecutionStep[]
 
+  @@unique([workflowId, triggerEventId])
+  @@index([organizationId, startedAt])
   @@index([workflowId, startedAt])
 }
 
@@ -1323,6 +1359,7 @@ model WorkflowExecutionStep {
   id          String                  @id @default(uuid()) @db.Uuid
   executionId String                  @db.Uuid
   nodeId      String
+  stepOrder   Int                     @default(0)
   status      WorkflowExecutionStatus
   input       Json?
   output      Json?

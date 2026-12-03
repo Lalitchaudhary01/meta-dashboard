@@ -27,6 +27,7 @@ interface WorkflowDetailsDrawerProps {
   onOpenBuilder: (wf: AutomationWorkflow) => void;
   onSimulateRun: (wfId: string) => void;
   onDeleteRequest: (wf: AutomationWorkflow) => void;
+  onInspectExecution?: (executionId: string) => void;
 }
 
 export function WorkflowDetailsDrawer({
@@ -37,6 +38,7 @@ export function WorkflowDetailsDrawer({
   onOpenBuilder,
   onSimulateRun,
   onDeleteRequest,
+  onInspectExecution,
 }: WorkflowDetailsDrawerProps) {
   if (!workflow) return null;
 
@@ -67,7 +69,7 @@ export function WorkflowDetailsDrawer({
               className="gap-1.5 text-xs"
             >
               <Play className="h-3.5 w-3.5 text-primary" />
-              Simulate Run
+              Dry-Run Test
             </Button>
             <Button
               size="sm"
@@ -159,18 +161,19 @@ export function WorkflowDetailsDrawer({
 
         <div className="space-y-2">
           <p className="text-xs font-semibold text-foreground">
-            Recent Executions (Demo)
+            Recent Executions
           </p>
           {wfLogs.length === 0 ? (
             <p className="text-xs text-tertiary">
-              No execution logs yet. Click Simulate Run to test locally.
+              No execution logs yet. Run a Dry-Run Test to validate this workflow.
             </p>
           ) : (
             <div className="space-y-2">
               {wfLogs.map((log) => (
                 <div
                   key={log.id}
-                  className="rounded-md border border-border bg-background/60 p-2.5 text-xs space-y-1"
+                  onClick={() => onInspectExecution?.(log.id)}
+                  className="cursor-pointer rounded-md border border-border bg-background/60 p-2.5 text-xs space-y-1 hover:border-primary/40"
                 >
                   <div className="flex items-center justify-between">
                     <span className="font-medium text-foreground">

@@ -3,6 +3,7 @@ import { ConversationPriority, ConversationStatus } from "@prisma/client";
 import { isServiceWindowActive } from "@/features/inbox/services/service-window.helpers";
 import { recordActivityLog, type AuthSessionContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { dispatchWorkflowTriggerEvent } from "@/server/queue/workflow-execution.service";
 import type { InboxMessage } from "@/types/crm";
 import {
   assignConversationRecord,
@@ -203,6 +204,13 @@ export async function assignConversationForSession(
       : "Unassigned conversation",
   });
 
+  void dispatchWorkflowTriggerEvent({
+    organizationId: ctx.organizationId,
+    triggerType: "CONVERSATION_ASSIGNED",
+    triggerEventId: `conv:${updated.id}:assign:${updated.assignedToId ?? "none"}:${Date.now()}`,
+    conversationId: updated.id,
+  }).catch(() => {});
+
   return {
     conversationId: updated.id,
     assignedToId: updated.assignedToId,
@@ -236,6 +244,16 @@ export async function updateConversationStatusForSession(
     entityId: updated.id,
     description: `Updated conversation${input.status ? ` status to ${input.status}` : ""}${input.priority ? ` priority to ${input.priority}` : ""}`,
   });
+
+  if (input.status) {
+    void dispatchWorkflowTriggerEvent({
+      organizationId: ctx.organizationId,
+      triggerType: "CONVERSATION_STATUS_CHANGED",
+      triggerEventId: `conv:${updated.id}:status:${updated.status}:${Date.now()}`,
+      conversationId: updated.id,
+      conversationStatus: updated.status,
+    }).catch(() => {});
+  }
 
   return {
     conversationId: updated.id,

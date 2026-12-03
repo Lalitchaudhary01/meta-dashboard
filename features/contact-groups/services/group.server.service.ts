@@ -2,6 +2,7 @@ import { Prisma } from "@prisma/client";
 
 import { recordActivityLog, type AuthSessionContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { dispatchWorkflowTriggerEvent } from "@/server/queue/workflow-execution.service";
 import type { SegmentDefinition } from "@/types/crm";
 import {
   addContactsToStaticGroup,
@@ -264,6 +265,16 @@ export async function addContactsToGroupForSession(
     affectedResource: group.name,
     description: `Added ${added} contact(s) to group "${group.name}"`,
   });
+
+  for (const contactId of contactIds) {
+    void dispatchWorkflowTriggerEvent({
+      organizationId: ctx.organizationId,
+      triggerType: "CONTACT_GROUP_ADDED",
+      triggerEventId: `group:${group.id}:contact:${contactId}:${Date.now()}`,
+      contactId,
+      groupId: group.id,
+    }).catch(() => {});
+  }
 
   return { added };
 }

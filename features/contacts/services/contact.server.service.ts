@@ -3,6 +3,7 @@ import { ConsentStatus, LeadStatus } from "@prisma/client";
 import { recordActivityLog, type AuthSessionContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { normalizePhoneE164 } from "@/server/integrations/meta-whatsapp.service";
+import { dispatchWorkflowTriggerEvent } from "@/server/queue/workflow-execution.service";
 import { enqueueIdempotentJob, QUEUE_NAMES } from "@/server/queue";
 import {
   findContactByIdInOrg,
@@ -213,6 +214,23 @@ export async function createContactForSession(
     description: `Created contact ${created.fullName} (${created.normalizedPhoneNumber})`,
   });
 
+  void dispatchWorkflowTriggerEvent({
+    organizationId: ctx.organizationId,
+    triggerType: "CONTACT_CREATED",
+    triggerEventId: `contact:${created.id}:created`,
+    contactId: created.id,
+  }).catch(() => {});
+
+  if (tags.length > 0) {
+    void dispatchWorkflowTriggerEvent({
+      organizationId: ctx.organizationId,
+      triggerType: "CONTACT_TAG_ADDED",
+      triggerEventId: `contact:${created.id}:tag:${tags[0]}`,
+      contactId: created.id,
+      tagName: tags[0],
+    }).catch(() => {});
+  }
+
   return { id: created.id };
 }
 
@@ -295,6 +313,23 @@ export async function updateContactForSession(
     affectedResource: nextName ?? existing.fullName,
     description: `Updated contact ${nextName ?? existing.fullName}`,
   });
+
+  void dispatchWorkflowTriggerEvent({
+    organizationId: ctx.organizationId,
+    triggerType: "CONTACT_UPDATED",
+    triggerEventId: `contact:${existing.id}:updated:${Date.now()}`,
+    contactId: existing.id,
+  }).catch(() => {});
+
+  if (resolvedTags && resolvedTags.length > 0) {
+    void dispatchWorkflowTriggerEvent({
+      organizationId: ctx.organizationId,
+      triggerType: "CONTACT_TAG_ADDED",
+      triggerEventId: `contact:${existing.id}:tag:${resolvedTags[0]}:${Date.now()}`,
+      contactId: existing.id,
+      tagName: resolvedTags[0],
+    }).catch(() => {});
+  }
 
   return { id: existing.id };
 }

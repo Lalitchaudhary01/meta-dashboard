@@ -13,15 +13,27 @@ import type {
 type CalendarMode = "month" | "week" | "day";
 
 const STATUS_DOT: Record<ScheduledMessageStatus, string> = {
+  Draft: "bg-slate-400",
   Upcoming: "bg-primary",
+  Scheduled: "bg-primary",
+  Queued: "bg-amber-500",
+  Processing: "bg-blue-500",
   Sent: "bg-blue-500",
+  Delivered: "bg-emerald-500",
+  Read: "bg-emerald-600",
   Failed: "bg-danger",
   Cancelled: "bg-tertiary",
 };
 
 const STATUS_TONE: Record<ScheduledMessageStatus, StatusTone> = {
+  Draft: "neutral",
   Upcoming: "success",
+  Scheduled: "info",
+  Queued: "warning",
+  Processing: "info",
   Sent: "info",
+  Delivered: "success",
+  Read: "success",
   Failed: "danger",
   Cancelled: "neutral",
 };

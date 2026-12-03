@@ -5,6 +5,8 @@ import {
   processCampaignLaunchJob,
   processCampaignRecipientJob,
 } from "@/server/queue/campaign-execution.service";
+import { processScheduledMessageJob } from "@/server/queue/scheduled-execution.service";
+import { processWorkflowRunJob } from "@/server/queue/workflow-execution.service";
 import {
   getRedisConnection,
   isRedisConfigured,
@@ -296,73 +298,13 @@ export async function processOutboundMessageJob(params: {
 }
 
 /**
- * Claims a scheduled message atomically so concurrent workers cannot double-send.
+ * Claims a scheduled message atomically via Phase 7 scheduled-execution service.
  */
 export async function processScheduledMessageIdempotently(
   scheduledMessageId: string
 ): Promise<{ claimed: boolean; status: string }> {
-  const claim = await prisma.scheduledMessage.updateMany({
-    where: {
-      id: scheduledMessageId,
-      status: { in: ["PENDING", "QUEUED"] },
-    },
-    data: { status: "PROCESSING" },
-  });
-
-  if (claim.count === 0) {
-    return { claimed: false, status: "ALREADY_CLAIMED_OR_FINISHED" };
-  }
-
-  const scheduled = await prisma.scheduledMessage.findUnique({
-    where: { id: scheduledMessageId },
-    include: { contact: true, template: true },
-  });
-
-  if (!scheduled || !scheduled.whatsappAccountId || !scheduled.contact) {
-    await prisma.scheduledMessage.update({
-      where: { id: scheduledMessageId },
-      data: {
-        status: "FAILED",
-        errorMessage:
-          "Missing connected WhatsApp Cloud API account or target contact.",
-      },
-    });
-    return { claimed: true, status: "FAILED" };
-  }
-
-  const result =
-    scheduled.messageType === "TEMPLATE" && scheduled.template
-      ? await sendWhatsAppTemplateMessage({
-          organizationId: scheduled.organizationId,
-          whatsappAccountId: scheduled.whatsappAccountId,
-          toNormalizedPhone: scheduled.contact.normalizedPhoneNumber,
-          templateName: scheduled.template.name,
-          languageCode: scheduled.template.language,
-        })
-      : await sendWhatsAppTextMessage({
-          organizationId: scheduled.organizationId,
-          whatsappAccountId: scheduled.whatsappAccountId,
-          toNormalizedPhone: scheduled.contact.normalizedPhoneNumber,
-          body: scheduled.content,
-        });
-
-  if (!result.configured || result.error || !result.metaMessageId) {
-    await prisma.scheduledMessage.update({
-      where: { id: scheduledMessageId },
-      data: {
-        status: "FAILED",
-        errorMessage: result.error ?? "Meta Cloud API delivery failed.",
-      },
-    });
-    return { claimed: true, status: "FAILED" };
-  }
-
-  await prisma.scheduledMessage.update({
-    where: { id: scheduledMessageId },
-    data: { status: "SENT", processedAt: new Date() },
-  });
-
-  return { claimed: true, status: "SENT" };
+  const res = await processScheduledMessageJob({ scheduledMessageId });
+  return { claimed: res.claimed, status: res.status };
 }
 
 export async function processMessageStatusUpdate(
@@ -397,7 +339,12 @@ export function startBackgroundWorkers(): Worker[] {
   const scheduledWorker = new Worker<{ scheduledMessageId: string }>(
     QUEUE_NAMES.SCHEDULED_MESSAGES,
     async (job) => {
-      await processScheduledMessageIdempotently(job.data.scheduledMessageId);
+      const maxAttempts = job.opts.attempts ?? 5;
+      await processScheduledMessageJob({
+        scheduledMessageId: job.data.scheduledMessageId,
+        isFinalAttempt: job.attemptsMade + 1 >= maxAttempts,
+        throwOnRetryable: true,
+      });
     },
     { connection, limiter: { max: 25, duration: 1000 } }
   );
@@ -443,6 +390,36 @@ export function startBackgroundWorkers(): Worker[] {
     { connection, limiter: { max: 20, duration: 1000 } }
   );
 
+  const workflowWorker = new Worker<{
+    executionId: string;
+    startStepIndex?: number;
+  }>(
+    QUEUE_NAMES.WORKFLOWS,
+    async (job) => {
+      await processWorkflowRunJob({
+        executionId: job.data.executionId,
+        startStepIndex: job.data.startStepIndex,
+        throwOnRetryable: true,
+      });
+    },
+    { connection, limiter: { max: 25, duration: 1000 } }
+  );
+
+  const workflowStepWorker = new Worker<{
+    executionId: string;
+    startStepIndex?: number;
+  }>(
+    QUEUE_NAMES.WORKFLOW_STEPS,
+    async (job) => {
+      await processWorkflowRunJob({
+        executionId: job.data.executionId,
+        startStepIndex: job.data.startStepIndex,
+        throwOnRetryable: true,
+      });
+    },
+    { connection, limiter: { max: 25, duration: 1000 } }
+  );
+
   return [
     outboundWorker,
     scheduledWorker,
@@ -450,5 +427,7 @@ export function startBackgroundWorkers(): Worker[] {
     statusWorker,
     campaignWorker,
     campaignMessagesWorker,
+    workflowWorker,
+    workflowStepWorker,
   ];
 }

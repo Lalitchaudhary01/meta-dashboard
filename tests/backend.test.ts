@@ -116,6 +116,63 @@ import {
   mapMetaTemplateStatusToPrisma,
 } from "../server/integrations/whatsapp/meta/meta-whatsapp.mapper";
 import { renderManagedTemplateBody } from "../lib/utils/template-render";
+import {
+  createCampaignInputSchema,
+  getCampaignRecipientsQuerySchema,
+  getCampaignsQuerySchema,
+  scheduleCampaignInputSchema,
+} from "../features/campaigns/schemas/campaign.schema";
+import {
+  calculateCampaignAnalyticsMetrics,
+  evaluateCampaignAudience,
+  isTemplateCompatibleWithAccount,
+  resolveRecipientTemplateParameters,
+  validateScheduleDateTime,
+} from "../features/campaigns/services/campaign.helpers";
+import { isValidCampaignRecipientTransition } from "../server/queue/campaign-execution.service";
+import {
+  createScheduledMessageInputSchema,
+  updateScheduledMessageInputSchema,
+} from "../features/scheduled-messages/schemas/scheduled.schema";
+import {
+  formatUtcInTimezone,
+  isValidIanaTimezone,
+  localDateTimeInTimezoneToUtc,
+} from "../features/scheduled-messages/services/timezone.helpers";
+import { isValidScheduledStatusTransition } from "../server/queue/scheduled-execution.service";
+import {
+  createWorkflowInputSchema,
+  testWorkflowInputSchema,
+} from "../features/automation/schemas/automation.schema";
+import {
+  MAX_EXECUTIONS_PER_ORG_PER_HOUR,
+  MAX_WORKFLOW_DEPTH,
+  canDispatchWorkflowEvent,
+  evaluateWorkflowConditionNode,
+  normalizeTriggerType,
+  parseWaitDurationMs,
+  simulateWorkflowDryRun,
+} from "../server/queue/workflow-execution.service";
+import {
+  analyticsRangeQuerySchema,
+  exportReportInputSchema,
+  getReportDataQuerySchema,
+} from "../features/analytics/schemas/analytics.schema";
+import {
+  enumerateDateKeys,
+  resolveDateRangeBounds,
+} from "../features/analytics/services/date-range.helpers";
+import {
+  computeAutomationRates,
+  computeCampaignMetricRates,
+  computeConversationLatencies,
+  computeMessageMetrics,
+} from "../features/analytics/services/analytics.metrics";
+import {
+  generateCsvExport,
+  generateExcelXmlExport,
+  sanitizeSpreadsheetCell,
+} from "../features/analytics/services/export.service";
 
 const TEST_AES_KEY =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1368,4 +1425,748 @@ test("Message Templates: renders preview variables, maps Meta payloads, lifecycl
   assert.equal(hasPermission(managerRole.permissions, "templates.create"), true);
   assert.equal(hasPermission(managerRole.permissions, "templates.approval.manage"), true);
   assert.equal(hasPermission(adminRole.permissions, "templates.delete"), true);
+});
+
+test("Campaigns: validates inputs, audience consent/opt-out/dedup filtering, template compatibility, and variable mapping", () => {
+  // Valid draft creation schema
+  assert.equal(
+    createCampaignInputSchema.safeParse({
+      name: "Winter VIP Broadcast",
+      description: "Early access launch alerts for opted-in VIP members.",
+      category: "PROMOTIONAL",
+      templateId: "00000000-0000-4000-8000-000000000010",
+      selectedGroupIds: ["00000000-0000-4000-8000-000000000020"],
+      variableMappings: { "1": "{{contact.name}}" },
+      variableFallbacks: { "1": "Valued Customer" },
+      mode: "draft",
+      timezone: "Asia/Kolkata",
+    }).success,
+    true
+  );
+
+  // Past schedule rejected
+  const now = Date.parse("2026-12-02T12:00:00Z");
+  assert.equal(
+    validateScheduleDateTime("2026-12-02T10:00:00Z", now).valid,
+    false
+  );
+  assert.equal(
+    validateScheduleDateTime("2026-12-03T10:00:00Z", now).valid,
+    true
+  );
+  assert.equal(validateScheduleDateTime("not-a-date", now).valid, false);
+
+  assert.equal(
+    scheduleCampaignInputSchema.safeParse({
+      campaignId: "bad-id",
+      scheduledAt: "2026-12-03T10:00:00Z",
+      timezone: "UTC",
+    }).success,
+    false
+  );
+
+  const listDefaults = getCampaignsQuerySchema.parse({});
+  assert.equal(listDefaults.page, 1);
+  assert.equal(listDefaults.status, "ALL");
+
+  const rcpDefaults = getCampaignRecipientsQuerySchema.parse({
+    campaignId: "00000000-0000-4000-8000-000000000010",
+  });
+  assert.equal(rcpDefaults.status, "ALL");
+
+  // Audience consent, opt-out, invalid phone, and phone deduplication
+  const candidates = [
+    {
+      id: "c1",
+      fullName: "Aarav Mehta",
+      countryCode: "+91",
+      phoneNumber: "9876543210",
+      normalizedPhoneNumber: "+919876543210",
+      leadStatus: "QUALIFIED",
+      tags: ["VIP"],
+      optInStatus: "opted_in" as const,
+    },
+    {
+      id: "c2",
+      fullName: "Duplicate Phone",
+      countryCode: "+91",
+      phoneNumber: "9876543210",
+      normalizedPhoneNumber: "+919876543210",
+      leadStatus: "NEW",
+      tags: [],
+      optInStatus: "opted_in" as const,
+    },
+    {
+      id: "c3",
+      fullName: "Opted Out User",
+      countryCode: "+91",
+      phoneNumber: "9876543211",
+      normalizedPhoneNumber: "+919876543211",
+      leadStatus: "NEW",
+      tags: [],
+      optInStatus: "opted_out" as const,
+    },
+    {
+      id: "c4",
+      fullName: "Pending Consent",
+      countryCode: "+91",
+      phoneNumber: "9876543212",
+      normalizedPhoneNumber: "+919876543212",
+      leadStatus: "NEW",
+      tags: [],
+      optInStatus: "pending" as const,
+    },
+    {
+      id: "c5",
+      fullName: "Invalid Phone",
+      countryCode: "+91",
+      phoneNumber: "12",
+      normalizedPhoneNumber: "invalid",
+      leadStatus: "NEW",
+      tags: [],
+      optInStatus: "opted_in" as const,
+    },
+  ];
+
+  // PROMOTIONAL requires opted_in & excludes pending, opted_out, invalid, duplicate
+  const promoEval = evaluateCampaignAudience(candidates, "PROMOTIONAL");
+  assert.deepEqual(
+    promoEval.eligible.map((c) => c.id),
+    ["c1"]
+  );
+  assert.equal(promoEval.deduplicatedCount, 1);
+  assert.equal(promoEval.optedOut.length, 1);
+  assert.equal(promoEval.missingConsent.length, 1);
+  assert.equal(promoEval.invalidPhone.length, 1);
+
+  // UTILITY still strictly excludes OPTED_OUT and invalid phones
+  const utilEval = evaluateCampaignAudience(candidates, "UTILITY");
+  assert.deepEqual(
+    utilEval.eligible.map((c) => c.id),
+    ["c1", "c4"]
+  );
+  assert.equal(utilEval.optedOut.length, 1);
+
+  // Account-template compatibility check
+  assert.equal(isTemplateCompatibleWithAccount(null, "acc-1"), true);
+  assert.equal(isTemplateCompatibleWithAccount("acc-1", "acc-1"), true);
+  assert.equal(isTemplateCompatibleWithAccount("acc-2", "acc-1"), false);
+
+  // Variable mapping + fallback resolution
+  const resolvedParams = resolveRecipientTemplateParameters(
+    ["2", "1", "3"],
+    [
+      { variableKey: "1", sourceField: "{{contact.name}}", defaultValue: "Guest" },
+      { variableKey: "2", sourceField: "{{contact.company}}", defaultValue: "Your Team" },
+      { variableKey: "3", sourceField: "", defaultValue: "WINTER20" },
+    ],
+    {
+      fullName: "Ananya Verma",
+      company: "",
+      normalizedPhoneNumber: "+919876543210",
+    }
+  );
+  assert.deepEqual(resolvedParams, ["Ananya Verma", "Your Team", "WINTER20"]);
+});
+
+test("Campaigns: enforces monotonic recipient lifecycle, analytics distinction, and RBAC permissions", () => {
+  // Valid progression: PENDING -> QUEUED -> PROCESSING -> SENT -> DELIVERED -> READ
+  assert.equal(isValidCampaignRecipientTransition("PENDING", "QUEUED"), true);
+  assert.equal(isValidCampaignRecipientTransition("QUEUED", "PROCESSING"), true);
+  assert.equal(isValidCampaignRecipientTransition("PROCESSING", "SENT"), true);
+  assert.equal(isValidCampaignRecipientTransition("SENT", "DELIVERED"), true);
+  assert.equal(isValidCampaignRecipientTransition("DELIVERED", "READ"), true);
+
+  // Idempotent & terminal guards
+  assert.equal(isValidCampaignRecipientTransition("SENT", "SENT"), false);
+  assert.equal(isValidCampaignRecipientTransition("DELIVERED", "SENT"), false);
+  assert.equal(isValidCampaignRecipientTransition("READ", "DELIVERED"), false);
+  assert.equal(isValidCampaignRecipientTransition("READ", "FAILED"), false);
+  assert.equal(isValidCampaignRecipientTransition("DELIVERED", "FAILED"), false);
+  assert.equal(isValidCampaignRecipientTransition("FAILED", "SENT"), false);
+  assert.equal(isValidCampaignRecipientTransition("SKIPPED", "QUEUED"), false);
+
+  // Pre-send cancellation & error handling
+  assert.equal(isValidCampaignRecipientTransition("QUEUED", "SKIPPED"), true);
+  assert.equal(isValidCampaignRecipientTransition("SENT", "SKIPPED"), false);
+  assert.equal(isValidCampaignRecipientTransition("PROCESSING", "FAILED"), true);
+
+  // Distinct analytics never conflate SENT with DELIVERED
+  const metrics = calculateCampaignAnalyticsMetrics({
+    totalTargeted: 100,
+    pendingCount: 0,
+    queuedCount: 10,
+    processingCount: 0,
+    sentCount: 80,
+    deliveredCount: 60,
+    readCount: 30,
+    failedCount: 5,
+    skippedCount: 5,
+  });
+  assert.equal(metrics.sentCount, 80);
+  assert.equal(metrics.deliveredCount, 60);
+  assert.equal(metrics.deliveryRate, 75);
+  assert.equal(metrics.readRate, 50);
+
+  // RBAC permissions check across roles
+  const analystRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ANALYST")!;
+  const agentRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  const managerRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "MANAGER")!;
+  const adminRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+
+  assert.equal(hasPermission(analystRole.permissions, "campaigns.view"), true);
+  assert.equal(hasPermission(analystRole.permissions, "campaigns.create"), false);
+  assert.equal(hasPermission(analystRole.permissions, "campaigns.send"), false);
+  assert.equal(hasPermission(agentRole.permissions, "campaigns.send"), false);
+  assert.equal(hasPermission(managerRole.permissions, "campaigns.send"), true);
+  assert.equal(hasPermission(managerRole.permissions, "campaigns.pause"), true);
+  assert.equal(hasPermission(adminRole.permissions, "campaigns.delete"), true);
+});
+
+test("Scheduled Messages: Zod validation, DST-safe IANA timezone conversion, and monotonic status transitions", () => {
+  // Zod validation: TEMPLATE requires templateId, SESSION_REPLY requires content, IANA timezone validated
+  const validTemplateSchedule = createScheduledMessageInputSchema.safeParse({
+    contactId: "11111111-1111-4111-8111-111111111111",
+    messageType: "TEMPLATE",
+    templateId: "22222222-2222-4222-8222-222222222222",
+    scheduledDate: "2026-12-10",
+    scheduledTime: "10:30",
+    timezone: "Asia/Kolkata",
+  });
+  assert.equal(validTemplateSchedule.success, true);
+
+  const missingTemplate = createScheduledMessageInputSchema.safeParse({
+    contactId: "11111111-1111-4111-8111-111111111111",
+    messageType: "TEMPLATE",
+    scheduledDate: "2026-12-10",
+    scheduledTime: "10:30",
+    timezone: "Asia/Kolkata",
+  });
+  assert.equal(missingTemplate.success, false);
+
+  const invalidTimezone = createScheduledMessageInputSchema.safeParse({
+    contactId: "11111111-1111-4111-8111-111111111111",
+    messageType: "SESSION_REPLY",
+    content: "Hello",
+    scheduledDate: "2026-12-10",
+    scheduledTime: "10:30",
+    timezone: "Mars/Olympus",
+  });
+  assert.equal(invalidTimezone.success, false);
+
+  const validPartialUpdate = updateScheduledMessageInputSchema.safeParse({
+    id: "33333333-3333-4333-8333-333333333333",
+    scheduledDate: "2026-12-15",
+    scheduledTime: "14:00",
+    timezone: "America/New_York",
+  });
+  assert.equal(validPartialUpdate.success, true);
+
+  // Timezone validation & DST conversion
+  assert.equal(isValidIanaTimezone("Asia/Kolkata"), true);
+  assert.equal(isValidIanaTimezone("Not/A_Zone"), false);
+
+  // Asia/Kolkata is fixed UTC+05:30 -> 2026-12-10 10:30 IST = 05:00 UTC
+  const kolkataUtc = localDateTimeInTimezoneToUtc(
+    "2026-12-10",
+    "10:30",
+    "Asia/Kolkata"
+  );
+  assert.equal(kolkataUtc.toISOString(), "2026-12-10T05:00:00.000Z");
+  const formattedKolkata = formatUtcInTimezone(kolkataUtc, "Asia/Kolkata");
+  assert.equal(formattedKolkata.date, "2026-12-10");
+  assert.equal(formattedKolkata.time, "10:30");
+
+  // DST test: America/New_York summer (EDT, UTC-4) vs winter (EST, UTC-5)
+  const summerNy = localDateTimeInTimezoneToUtc(
+    "2026-07-15",
+    "09:00",
+    "America/New_York"
+  );
+  assert.equal(summerNy.toISOString(), "2026-07-15T13:00:00.000Z");
+  const winterNy = localDateTimeInTimezoneToUtc(
+    "2026-12-15",
+    "09:00",
+    "America/New_York"
+  );
+  assert.equal(winterNy.toISOString(), "2026-12-15T14:00:00.000Z");
+
+  // Status transition monotonicity
+  assert.equal(isValidScheduledStatusTransition("DRAFT", "SCHEDULED"), true);
+  assert.equal(isValidScheduledStatusTransition("SCHEDULED", "PROCESSING"), true);
+  assert.equal(isValidScheduledStatusTransition("PROCESSING", "SENT"), true);
+  assert.equal(isValidScheduledStatusTransition("SENT", "DELIVERED"), true);
+  assert.equal(isValidScheduledStatusTransition("DELIVERED", "READ"), true);
+  assert.equal(isValidScheduledStatusTransition("READ", "DELIVERED"), false);
+  assert.equal(isValidScheduledStatusTransition("SCHEDULED", "CANCELLED"), true);
+  assert.equal(isValidScheduledStatusTransition("SENT", "CANCELLED"), false);
+  assert.equal(isValidScheduledStatusTransition("CANCELLED", "SCHEDULED"), false);
+});
+
+test("Automation Engine: triggers, loop/quota guards, conditions, WAIT delays, dry-run & RBAC", () => {
+  // Zod validation & graph activation validation
+  const createValid = createWorkflowInputSchema.safeParse({
+    name: "VIP Inbound Reply",
+    description: "Send greeting template for VIP inquiries.",
+    triggerType: "INBOUND_MESSAGE_RECEIVED",
+    nodes: [
+      {
+        id: "t1",
+        kind: "trigger",
+        title: "Inbound Message",
+        subtype: "INBOUND_MESSAGE_RECEIVED",
+        configSummary: "Inbound",
+        params: {},
+      },
+      {
+        id: "a1",
+        kind: "action",
+        title: "Tag VIP",
+        subtype: "ADD_CONTACT_TAG",
+        configSummary: "Add VIP",
+        params: { tag: "VIP" },
+      },
+    ],
+  });
+  assert.equal(createValid.success, true);
+
+  const testValid = testWorkflowInputSchema.safeParse({
+    workflowId: "44444444-4444-4444-8444-444444444444",
+    messageContent: "Need pricing",
+    persistDryRunLog: false,
+  });
+  assert.equal(testValid.success, true);
+
+  assert.equal(
+    validateWorkflowNodesForActivation([
+      {
+        id: "t1",
+        kind: "trigger",
+        title: "Trigger",
+        subtype: "CONTACT_CREATED",
+        configSummary: "",
+        params: {},
+      },
+    ]).valid,
+    false
+  );
+  assert.equal(
+    validateWorkflowNodesForActivation([
+      {
+        id: "t1",
+        kind: "trigger",
+        title: "Trigger",
+        subtype: "CONTACT_CREATED",
+        configSummary: "",
+        params: {},
+      },
+      {
+        id: "a1",
+        kind: "action",
+        title: "Notify",
+        subtype: "INTERNAL_NOTIFICATION",
+        configSummary: "Ping",
+        params: {},
+      },
+    ]).valid,
+    true
+  );
+
+  // Trigger normalization (canonical & UI alias names)
+  assert.equal(normalizeTriggerType("Incoming WhatsApp Message"), "INBOUND_MESSAGE_RECEIVED");
+  assert.equal(normalizeTriggerType("CONTACT_TAG_ADDED"), "CONTACT_TAG_ADDED");
+  assert.equal(normalizeTriggerType("UNKNOWN_EVENT"), null);
+
+  // Recursion, cycle, and rate quota guards
+  assert.equal(
+    canDispatchWorkflowEvent({
+      workflowId: "wf-1",
+      depth: 0,
+      visitedWorkflowIds: [],
+      recentOrgExecutionsCount: 10,
+    }).allowed,
+    true
+  );
+  assert.equal(
+    canDispatchWorkflowEvent({
+      workflowId: "wf-1",
+      depth: MAX_WORKFLOW_DEPTH,
+      visitedWorkflowIds: [],
+      recentOrgExecutionsCount: 0,
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canDispatchWorkflowEvent({
+      workflowId: "wf-1",
+      depth: 1,
+      visitedWorkflowIds: ["wf-1"],
+      recentOrgExecutionsCount: 0,
+    }).allowed,
+    false
+  );
+  assert.equal(
+    canDispatchWorkflowEvent({
+      workflowId: "wf-2",
+      depth: 1,
+      visitedWorkflowIds: ["wf-1"],
+      recentOrgExecutionsCount: MAX_EXECUTIONS_PER_ORG_PER_HOUR,
+    }).allowed,
+    false
+  );
+
+  // Condition evaluation suite
+  const snapshot = {
+    contactTags: ["VIP", "Enterprise"],
+    contactGroupIds: ["grp-1"],
+    leadStatus: "QUALIFIED",
+    optInStatus: "OPTED_IN",
+    customFields: { plan: "pro" },
+    conversationStatus: "OPEN",
+    messageContent: "Looking for enterprise pricing tier",
+    now: new Date("2026-12-10T10:00:00.000Z"),
+  };
+
+  assert.equal(
+    evaluateWorkflowConditionNode(
+      { subtype: "CONTACT_TAG", params: { tag: "vip", operator: "has" } },
+      snapshot
+    ).matched,
+    true
+  );
+  assert.equal(
+    evaluateWorkflowConditionNode(
+      { subtype: "CONTACT_TAG", params: { tag: "vip", operator: "not_has" } },
+      snapshot
+    ).matched,
+    false
+  );
+  assert.equal(
+    evaluateWorkflowConditionNode(
+      { subtype: "CONTACT_GROUP", params: { groupId: "grp-1" } },
+      snapshot
+    ).matched,
+    true
+  );
+  assert.equal(
+    evaluateWorkflowConditionNode(
+      { subtype: "LEAD_STATUS", params: { leadStatus: "QUALIFIED" } },
+      snapshot
+    ).matched,
+    true
+  );
+  assert.equal(
+    evaluateWorkflowConditionNode(
+      { subtype: "CUSTOM_FIELD", params: { fieldKey: "plan", value: "pro" } },
+      snapshot
+    ).matched,
+    true
+  );
+  assert.equal(
+    evaluateWorkflowConditionNode(
+      { subtype: "CONVERSATION_STATUS", params: { status: "OPEN" } },
+      snapshot
+    ).matched,
+    true
+  );
+  assert.equal(
+    evaluateWorkflowConditionNode(
+      { subtype: "MESSAGE_CONTENT", params: { keywords: "discount, pricing" } },
+      snapshot
+    ).matched,
+    true
+  );
+  assert.equal(
+    evaluateWorkflowConditionNode(
+      {
+        subtype: "TIME_WINDOW",
+        params: { timezone: "UTC", startHour: "9", endHour: "18" },
+      },
+      snapshot
+    ).matched,
+    true
+  );
+  assert.equal(
+    evaluateWorkflowConditionNode(
+      { subtype: "OPT_IN_STATUS", params: { value: "OPTED_IN" } },
+      snapshot
+    ).matched,
+    true
+  );
+
+  // WAIT delay duration parsing
+  assert.equal(parseWaitDurationMs({ duration: "2 hours" }), 2 * 60 * 60 * 1000);
+  assert.equal(parseWaitDurationMs({ duration: "15 minutes" }), 15 * 60 * 1000);
+
+  // Non-mutating Dry-Run simulation
+  const dryPass = simulateWorkflowDryRun({
+    nodes: [
+      {
+        id: "n1",
+        kind: "trigger",
+        title: "Inbound",
+        subtype: "INBOUND_MESSAGE_RECEIVED",
+        configSummary: "",
+        params: {},
+      },
+      {
+        id: "n2",
+        kind: "condition",
+        title: "Tag VIP",
+        subtype: "CONTACT_TAG",
+        configSummary: "Has VIP",
+        params: { tag: "VIP" },
+      },
+      {
+        id: "n3",
+        kind: "delay",
+        title: "Wait 15m",
+        subtype: "WAIT",
+        configSummary: "15 minutes",
+        params: { duration: "15 minutes" },
+      },
+      {
+        id: "n4",
+        kind: "action",
+        title: "Send Reply",
+        subtype: "SEND_TEXT_MESSAGE",
+        configSummary: "Welcome",
+        params: { message: "Welcome!" },
+      },
+    ],
+    snapshot,
+  });
+  assert.equal(dryPass.outcome, "SUCCESS");
+  assert.equal(dryPass.steps.length, 4);
+
+  const drySkip = simulateWorkflowDryRun({
+    nodes: [
+      {
+        id: "n1",
+        kind: "trigger",
+        title: "Inbound",
+        subtype: "INBOUND_MESSAGE_RECEIVED",
+        configSummary: "",
+        params: {},
+      },
+      {
+        id: "n2",
+        kind: "condition",
+        title: "Missing Tag",
+        subtype: "CONTACT_TAG",
+        configSummary: "Has CHURN",
+        params: { tag: "CHURN" },
+      },
+      {
+        id: "n3",
+        kind: "action",
+        title: "Never Reached",
+        subtype: "INTERNAL_NOTIFICATION",
+        configSummary: "",
+        params: {},
+      },
+    ],
+    snapshot,
+  });
+  assert.equal(drySkip.outcome, "SKIPPED");
+  assert.equal(drySkip.steps.length, 2);
+
+  // RBAC enforcement for Scheduled Messages & Automation across workspace roles
+  const analystRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ANALYST")!;
+  const agentRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  const managerRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "MANAGER")!;
+  const adminRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+
+  assert.equal(hasPermission(analystRole.permissions, "scheduled.manage"), false);
+  assert.equal(hasPermission(analystRole.permissions, "automation.manage"), false);
+  assert.equal(hasPermission(agentRole.permissions, "scheduled.view"), true);
+  assert.equal(hasPermission(agentRole.permissions, "scheduled.manage"), false);
+  assert.equal(hasPermission(agentRole.permissions, "automation.manage"), false);
+  assert.equal(hasPermission(managerRole.permissions, "scheduled.manage"), true);
+  assert.equal(hasPermission(managerRole.permissions, "automation.manage"), true);
+  assert.equal(hasPermission(adminRole.permissions, "scheduled.manage"), true);
+  assert.equal(hasPermission(adminRole.permissions, "automation.manage"), true);
+});
+
+test("Analytics: timezone-aware date boundaries, status distinction, latencies, exports & RBAC", () => {
+  // 1. Message status distinction: SENT is never counted as DELIVERED
+  const msgMetrics = computeMessageMetrics({
+    queuedCount: 5,
+    sentOnlyCount: 40,
+    deliveredOnlyCount: 30,
+    readCount: 30,
+    failedCount: 10,
+    inboundCount: 25,
+    outboundCount: 115,
+  });
+  assert.equal(msgMetrics.pendingCount, 5);
+  assert.equal(msgMetrics.sentOnlyCount, 40);
+  assert.equal(msgMetrics.totalSent, 100); // 40 + 30 + 30
+  assert.equal(msgMetrics.deliveredTotal, 60); // 30 + 30 (SENT=40 excluded)
+  assert.equal(msgMetrics.readTotal, 30);
+  assert.equal(msgMetrics.failedTotal, 10);
+  assert.equal(msgMetrics.deliveryRate, 60); // 60 / 100
+  assert.equal(msgMetrics.readRate, 50); // 30 / 60
+  assert.equal(msgMetrics.failureRate, 9.1); // 10 / 110
+
+  // 2. Date boundaries respect organization timezone with non-overlapping prev range
+  const fixedNow = new Date("2026-12-03T10:15:00.000Z"); // 15:45 IST in Asia/Kolkata
+  const todayIst = resolveDateRangeBounds({
+    preset: "today",
+    timezone: "Asia/Kolkata",
+    now: fixedNow,
+  });
+  assert.equal(todayIst.fromDateKey, "2026-12-03");
+  assert.equal(todayIst.toDateKey, "2026-12-03");
+  assert.equal(todayIst.fromUtc.toISOString(), "2026-12-02T18:30:00.000Z");
+  assert.equal(todayIst.toUtc.toISOString(), "2026-12-03T18:29:59.999Z");
+  assert.equal(todayIst.prevFromUtc.toISOString(), "2026-12-01T18:30:00.000Z");
+  assert.equal(todayIst.prevToUtc.toISOString(), "2026-12-02T18:29:59.999Z");
+
+  const yesterdayBounds = resolveDateRangeBounds({
+    preset: "yesterday",
+    timezone: "Asia/Kolkata",
+    now: fixedNow,
+  });
+  assert.equal(yesterdayBounds.fromDateKey, "2026-12-02");
+  assert.equal(yesterdayBounds.toDateKey, "2026-12-02");
+
+  const thisMonth = resolveDateRangeBounds({
+    preset: "this_month",
+    timezone: "UTC",
+    now: fixedNow,
+  });
+  assert.equal(thisMonth.fromDateKey, "2026-12-01");
+  assert.equal(thisMonth.toDateKey, "2026-12-03");
+  assert.deepEqual(
+    enumerateDateKeys(thisMonth.fromDateKey, thisMonth.toDateKey),
+    ["2026-12-01", "2026-12-02", "2026-12-03"]
+  );
+
+  const lastMonth = resolveDateRangeBounds({
+    preset: "last_month",
+    timezone: "UTC",
+    now: fixedNow,
+  });
+  assert.equal(lastMonth.fromDateKey, "2026-11-01");
+  assert.equal(lastMonth.toDateKey, "2026-11-30");
+
+  assert.throws(() =>
+    resolveDateRangeBounds({
+      preset: "custom",
+      custom: { from: "2025-01-01", to: "2026-12-01" },
+      timezone: "UTC",
+    })
+  );
+
+  // 3. Campaign metrics consistency
+  const campRates = computeCampaignMetricRates({
+    totalTargeted: 200,
+    queuedCount: 20,
+    pendingCount: 10,
+    sentCount: 120,
+    deliveredCount: 90,
+    readCount: 45,
+    failedCount: 30,
+    skippedCount: 20,
+  });
+  assert.equal(campRates.deliveryRate, 75);
+  assert.equal(campRates.readRate, 50);
+  assert.equal(campRates.failureRate, 20);
+
+  // 4. Conversation response & resolution latency (null when unavailable)
+  const emptyLatency = computeConversationLatencies([
+    {
+      conversationId: "c-no-reply",
+      status: "OPEN",
+      createdAt: new Date("2026-12-03T10:00:00Z"),
+      updatedAt: new Date("2026-12-03T10:05:00Z"),
+      messages: [
+        { direction: "INBOUND", createdAt: new Date("2026-12-03T10:00:00Z") },
+      ],
+    },
+  ]);
+  assert.equal(emptyLatency.avgResponseMinutes, null);
+  assert.equal(emptyLatency.avgResolutionMinutes, null);
+
+  const realLatency = computeConversationLatencies([
+    {
+      conversationId: "c-1",
+      status: "CLOSED",
+      createdAt: new Date("2026-12-03T10:00:00Z"),
+      updatedAt: new Date("2026-12-03T10:30:00Z"),
+      messages: [
+        { direction: "INBOUND", createdAt: new Date("2026-12-03T10:02:00Z") },
+        { direction: "OUTBOUND", createdAt: new Date("2026-12-03T10:07:00Z") },
+        { direction: "OUTBOUND", createdAt: new Date("2026-12-03T10:15:00Z") },
+      ],
+    },
+  ]);
+  assert.equal(realLatency.avgResponseMinutes, 5);
+  assert.equal(realLatency.avgResolutionMinutes, 30);
+
+  // 5. Automation success / failure calculation
+  const autoRates = computeAutomationRates({
+    totalExecutions: 100,
+    successfulExecutions: 80,
+    failedExecutions: 10,
+    skippedExecutions: 10,
+  });
+  assert.equal(autoRates.successRate, 80);
+  assert.equal(autoRates.failureRate, 10);
+
+  // 6. Export safety (formula injection neutralization) & CSV/Excel generation
+  assert.equal(sanitizeSpreadsheetCell("=SUM(A1:A10)"), "'=SUM(A1:A10)");
+  const csv = generateCsvExport(
+    [
+      { key: "name", label: "Name" },
+      { key: "sent", label: "Sent" },
+    ],
+    [{ name: "=HYPERLINK(\"bad\")", sent: 42 }]
+  );
+  assert.ok(csv.includes("\"'=HYPERLINK"));
+  const xls = generateExcelXmlExport(
+    "Messages",
+    [
+      { key: "name", label: "Name" },
+      { key: "sent", label: "Sent" },
+    ],
+    [{ name: "Welcome", sent: 42 }]
+  );
+  assert.ok(xls.includes("<Workbook"));
+  assert.ok(xls.includes('<Data ss:Type="Number">42</Data>'));
+
+  // 7. Validation bounds & RBAC permissions
+  assert.equal(
+    analyticsRangeQuerySchema.safeParse({ preset: "custom" }).success,
+    false
+  );
+  assert.equal(
+    getReportDataQuerySchema.safeParse({
+      reportType: "MESSAGES",
+      pageSize: 500,
+    }).success,
+    false
+  );
+  assert.equal(
+    exportReportInputSchema.safeParse({
+      reportType: "CONTACTS",
+      maxRows: 10_000,
+    }).success,
+    false
+  );
+
+  const agentRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  const analystRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ANALYST")!;
+  const managerRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "MANAGER")!;
+  const adminRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+
+  assert.equal(hasPermission(agentRole.permissions, "analytics.view"), false);
+  assert.equal(hasPermission(agentRole.permissions, "reports.export"), false);
+  assert.equal(hasPermission(analystRole.permissions, "analytics.view"), true);
+  assert.equal(hasPermission(analystRole.permissions, "reports.analytics.view"), true);
+  assert.equal(hasPermission(analystRole.permissions, "reports.team.view"), true);
+  assert.equal(hasPermission(analystRole.permissions, "reports.export"), true);
+  assert.equal(hasPermission(managerRole.permissions, "reports.export"), true);
+  assert.equal(hasPermission(adminRole.permissions, "reports.export"), true);
 });

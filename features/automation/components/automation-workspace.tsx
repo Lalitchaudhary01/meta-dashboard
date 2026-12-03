@@ -35,7 +35,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { RECOMMENDED_WORKFLOW_TEMPLATES } from "@/config/modules-demo-data";
-import { crmActions, useCrmState } from "@/lib/crm-store";
+import { useCrmState } from "@/lib/crm-store";
+import { useAutomationWorkflows } from "../hooks/use-automation-workflows";
+import type {
+  WorkflowExecutionDTO,
+  WorkflowStatusCode,
+} from "../types/automation.types";
 import { useToast } from "@/providers/toast-provider";
 import { formatNumber } from "@/lib/utils";
 import type {
@@ -52,42 +57,55 @@ const STATUS_TONE: Record<WorkflowStatus, StatusTone> = {
 };
 
 export function AutomationWorkspace() {
-  const { workflows, executionLogs, templates } = useCrmState();
+  const { templates } = useCrmState();
   const { toast } = useToast();
+  const {
+    uiWorkflows: workflows,
+    executionLogs,
+    executions,
+    executionsPage,
+    executionsTotalPages,
+    setExecQuery,
+    page,
+    totalCount,
+    totalPages,
+    kpis: rawKpis,
+    readiness,
+    query,
+    setQuery,
+    loading,
+    createWorkflow,
+    updateWorkflow,
+    deleteWorkflow,
+    activateWorkflow,
+    deactivateWorkflow,
+    testWorkflow,
+    getExecutionById,
+  } = useAutomationWorkflows();
 
-  const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | WorkflowStatus>("all");
+  const kpis = useMemo(
+    () => ({
+      total: rawKpis.total,
+      active: rawKpis.active,
+      paused: rawKpis.paused,
+      executions: rawKpis.totalExecutions,
+    }),
+    [rawKpis]
+  );
+
   const [builderTarget, setBuilderTarget] = useState<AutomationWorkflow | null>(
     null
   );
   const [isNewBuilder, setIsNewBuilder] = useState(false);
   const [drawerWorkflowId, setDrawerWorkflowId] = useState<string | null>(null);
   const [logsDialogOpen, setLogsDialogOpen] = useState(false);
+  const [selectedExecution, setSelectedExecution] =
+    useState<WorkflowExecutionDTO | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AutomationWorkflow | null>(
     null
   );
 
-  const kpis = useMemo(
-    () => ({
-      total: workflows.length,
-      active: workflows.filter((w) => w.status === "Active").length,
-      paused: workflows.filter((w) => w.status === "Paused").length,
-      executions: workflows.reduce((sum, w) => sum + w.executions, 0),
-    }),
-    [workflows]
-  );
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return workflows.filter((w) => {
-      if (statusFilter !== "all" && w.status !== statusFilter) return false;
-      if (!q) return true;
-      return (
-        w.name.toLowerCase().includes(q) ||
-        w.triggerLabel.toLowerCase().includes(q)
-      );
-    });
-  }, [workflows, search, statusFilter]);
+  const filtered = workflows;
 
   const drawerWorkflow = useMemo(
     () => workflows.find((w) => w.id === drawerWorkflowId) ?? null,
@@ -152,37 +170,107 @@ export function AutomationWorkspace() {
         onSimulateRun={
           isNewBuilder
             ? undefined
-            : (id) => {
-                crmActions.simulateWorkflowRun(id);
-                toast({
-                  title: "Demo execution logged",
-                  description: "Simulated workflow nodes locally.",
-                  tone: "success",
+            : async (id) => {
+                const res = await testWorkflow({
+                  workflowId: id,
+                  persistDryRunLog: true,
                 });
+                if (res.success && res.data) {
+                  toast({
+                    title: `Dry-Run ${res.data.outcome}`,
+                    description: `${res.data.steps.length} node(s) evaluated for ${res.data.contactName} without sending live messages.`,
+                    tone: res.data.outcome === "SKIPPED" ? "warning" : "success",
+                  });
+                } else {
+                  toast({
+                    title: "Dry-run failed",
+                    description: res.error,
+                    tone: "danger",
+                  });
+                }
               }
         }
-        onSave={(saved) => {
+        onSave={async (saved) => {
           if (isNewBuilder) {
-            const created = crmActions.createWorkflow({
+            const createRes = await createWorkflow({
               name: saved.name,
               description: saved.description,
-              triggerLabel: saved.triggerLabel,
-              status: saved.status,
+              triggerType: saved.triggerLabel,
               nodes: saved.nodes,
             });
-            setBuilderTarget(created);
+            if (!createRes.success || !createRes.data) {
+              toast({
+                title: "Create workflow failed",
+                description: createRes.error,
+                tone: "danger",
+              });
+              return;
+            }
+            const createdUi = createRes.data.ui;
+            if (saved.status === "Active") {
+              const actRes = await activateWorkflow(createdUi.id);
+              if (!actRes.success) {
+                setBuilderTarget(createdUi);
+                setIsNewBuilder(false);
+                toast({
+                  title: "Saved as Draft",
+                  description: actRes.error,
+                  tone: "warning",
+                });
+                return;
+              }
+              setBuilderTarget({ ...createdUi, status: "Active" });
+            } else {
+              setBuilderTarget(createdUi);
+            }
             setIsNewBuilder(false);
             toast({
-              title: "Workflow created",
-              description: `"${created.name}" saved in Demo Mode.`,
+              title: "Workflow saved",
+              description: `"${createdUi.name}" persisted cleanly.`,
               tone: "success",
             });
           } else {
-            crmActions.updateWorkflow(saved.id, saved);
-            setBuilderTarget(saved);
+            const updateRes = await updateWorkflow({
+              workflowId: saved.id,
+              name: saved.name,
+              description: saved.description,
+              triggerType: saved.triggerLabel,
+              nodes: saved.nodes,
+            });
+            if (!updateRes.success || !updateRes.data) {
+              toast({
+                title: "Update failed",
+                description: updateRes.error,
+                tone: "danger",
+              });
+              return;
+            }
+            let updatedUi = updateRes.data.ui;
+            if (saved.status === "Active" && updatedUi.status !== "Active") {
+              const actRes = await activateWorkflow(saved.id);
+              if (!actRes.success) {
+                setBuilderTarget(updatedUi);
+                toast({
+                  title: "Saved changes (activation blocked)",
+                  description: actRes.error,
+                  tone: "warning",
+                });
+                return;
+              }
+              updatedUi = { ...updatedUi, status: "Active" };
+            } else if (
+              saved.status === "Paused" &&
+              updatedUi.status === "Active"
+            ) {
+              const deactRes = await deactivateWorkflow(saved.id);
+              if (deactRes.success) {
+                updatedUi = { ...updatedUi, status: "Paused" };
+              }
+            }
+            setBuilderTarget(updatedUi);
             toast({
               title: "Workflow updated",
-              description: `"${saved.name}" saved.`,
+              description: `"${updatedUi.name}" saved.`,
               tone: "success",
             });
           }
@@ -288,12 +376,24 @@ export function AutomationWorkspace() {
           <Button
             variant="ghost"
             size="icon"
-            onClick={() => {
-              const next = crmActions.toggleWorkflowStatus(wf.id);
-              if (next) {
+            onClick={async () => {
+              const res =
+                wf.status === "Active"
+                  ? await deactivateWorkflow(wf.id)
+                  : await activateWorkflow(wf.id);
+              if (res.success) {
                 toast({
-                  title: `Workflow ${next.toLowerCase()}`,
+                  title:
+                    wf.status === "Active"
+                      ? "Workflow paused"
+                      : "Workflow activated",
                   tone: "info",
+                });
+              } else {
+                toast({
+                  title: "Cannot update status",
+                  description: res.error,
+                  tone: "warning",
                 });
               }
             }}
@@ -324,10 +424,10 @@ export function AutomationWorkspace() {
     <div className="space-y-6">
       <PageHeader
         title="Automation"
-        description="Automate repetitive customer conversations and follow-ups."
+        description="Event-driven WhatsApp workflows triggered across CRM & inbox events."
         badge={
           <span className="inline-flex items-center rounded-md bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-            Demo Simulation
+            {readiness.canActivateLive ? "BullMQ Event Engine" : "Dry-Run & Draft Mode"}
           </span>
         }
         actions={
@@ -352,6 +452,15 @@ export function AutomationWorkspace() {
           </>
         }
       />
+
+      {!readiness.canActivateLive && readiness.reason ? (
+        <div className="rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-xs text-foreground">
+          <p className="font-semibold">Automation Worker Readiness</p>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            {readiness.reason}
+          </p>
+        </div>
+      ) : null}
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -389,22 +498,30 @@ export function AutomationWorkspace() {
           left={
             <>
               <SearchInput
-                value={search}
-                onChange={setSearch}
+                value={query.search}
+                onChange={(val) =>
+                  setQuery((prev) => ({ ...prev, search: val, page: 1 }))
+                }
                 placeholder="Search workflows or triggers..."
                 ariaLabel="Search workflows"
                 className="w-full sm:w-64"
               />
               <FilterDropdown
                 label="Status"
-                value={statusFilter}
-                onChange={(v) => setStatusFilter(v as "all" | WorkflowStatus)}
+                value={query.status}
+                onChange={(v) =>
+                  setQuery((prev) => ({
+                    ...prev,
+                    status: v as WorkflowStatusCode | "ALL",
+                    page: 1,
+                  }))
+                }
                 options={[
-                  { value: "all", label: "All Statuses" },
-                  { value: "Active", label: "Active" },
-                  { value: "Paused", label: "Paused" },
-                  { value: "Draft", label: "Draft" },
-                  { value: "Error", label: "Error" },
+                  { value: "ALL", label: "All Statuses" },
+                  { value: "ACTIVE", label: "Active" },
+                  { value: "PAUSED", label: "Paused" },
+                  { value: "DRAFT", label: "Draft" },
+                  { value: "ERROR", label: "Error" },
                 ]}
               />
             </>
@@ -420,12 +537,46 @@ export function AutomationWorkspace() {
           emptyState={
             <EmptyState
               icon={WorkflowIcon}
-              title="No workflows found"
+              title={loading ? "Loading workflows..." : "No workflows found"}
               description="Create a custom workflow or start from one of the recommended templates below."
-              badgeText="Empty"
+              badgeText={loading ? "Loading" : "Empty"}
             />
           }
         />
+        {totalPages > 1 ? (
+          <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs text-muted-foreground">
+            <span>
+              Page {page} of {totalPages} ({totalCount} workflows)
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={page <= 1}
+                onClick={() =>
+                  setQuery((prev) => ({ ...prev, page: Math.max(1, prev.page - 1) }))
+                }
+                className="h-7 text-xs"
+              >
+                Previous
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={page >= totalPages}
+                onClick={() =>
+                  setQuery((prev) => ({
+                    ...prev,
+                    page: Math.min(totalPages, prev.page + 1),
+                  }))
+                }
+                className="h-7 text-xs"
+              >
+                Next
+              </Button>
+            </div>
+          </div>
+        ) : null}
       </Card>
 
       {/* Recommended Workflow Templates */}
@@ -488,55 +639,191 @@ export function AutomationWorkspace() {
           setIsNewBuilder(false);
           setBuilderTarget(wf);
         }}
-        onSimulateRun={(id) => {
-          crmActions.simulateWorkflowRun(id);
-          toast({
-            title: "Demo execution logged",
-            description: "Added simulated run to execution history.",
-            tone: "success",
+        onSimulateRun={async (id) => {
+          const res = await testWorkflow({
+            workflowId: id,
+            persistDryRunLog: true,
           });
+          if (res.success && res.data) {
+            toast({
+              title: `Dry-Run ${res.data.outcome}`,
+              description: `Evaluated ${res.data.steps.length} step(s) for ${res.data.contactName}.`,
+              tone: res.data.outcome === "SKIPPED" ? "warning" : "success",
+            });
+          } else {
+            toast({
+              title: "Dry-run failed",
+              description: res.error,
+              tone: "danger",
+            });
+          }
+        }}
+        onInspectExecution={async (executionId) => {
+          const detail = await getExecutionById(executionId);
+          if (detail) {
+            setSelectedExecution(detail);
+            setLogsDialogOpen(true);
+          }
         }}
         onDeleteRequest={(wf) => setDeleteTarget(wf)}
       />
 
       {/* Execution Logs Modal */}
-      <Dialog open={logsDialogOpen} onOpenChange={setLogsDialogOpen}>
+      <Dialog
+        open={logsDialogOpen}
+        onOpenChange={(open) => {
+          setLogsDialogOpen(open);
+          if (!open) setSelectedExecution(null);
+        }}
+      >
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Workflow Execution Logs</DialogTitle>
+            <DialogTitle>
+              {selectedExecution
+                ? `Execution Trace · ${selectedExecution.workflowName}`
+                : "Workflow Execution Logs"}
+            </DialogTitle>
             <DialogDescription>
-              Simulated local automation runs across your demo contacts.
+              {selectedExecution
+                ? `${selectedExecution.triggerType} · ${selectedExecution.contactName} · ${selectedExecution.isDryRun ? "Dry Run" : "Live Execution"}`
+                : "Recorded workflow executions and dry-run diagnostics across your workspace."}
             </DialogDescription>
           </DialogHeader>
-          <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
-            {executionLogs.map((log) => (
-              <div
-                key={log.id}
-                className="flex flex-col gap-1 rounded-lg border border-border bg-background/60 p-3 text-xs"
+
+          {selectedExecution ? (
+            <div className="space-y-3">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setSelectedExecution(null)}
+                className="h-7 text-xs"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-foreground">
-                    {log.workflowName} · {log.contactName}
-                  </span>
-                  <StatusBadge
-                    label={log.status}
-                    tone={
-                      log.status === "Success"
-                        ? "success"
-                        : log.status === "Skipped"
-                          ? "warning"
-                          : "danger"
-                    }
-                    withDot={false}
-                  />
-                </div>
-                <p className="text-muted-foreground">{log.detail}</p>
-                <span className="text-[10.5px] text-tertiary">
-                  {log.timestamp}
-                </span>
+                Back to Execution List
+              </Button>
+              <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+                {(selectedExecution.steps ?? []).length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    No step logs recorded for this execution.
+                  </p>
+                ) : (
+                  (selectedExecution.steps ?? []).map((step) => (
+                    <div
+                      key={step.id}
+                      className="rounded-lg border border-border bg-background/60 p-3 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-foreground">
+                          Step {step.stepOrder + 1}: {step.nodeId}
+                        </span>
+                        <StatusBadge
+                          label={step.status}
+                          tone={
+                            step.status === "SUCCESS"
+                              ? "success"
+                              : step.status === "FAILED"
+                                ? "danger"
+                                : "warning"
+                          }
+                          withDot={false}
+                        />
+                      </div>
+                      {step.output ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          {JSON.stringify(step.output)}
+                        </p>
+                      ) : null}
+                      {step.error ? (
+                        <p className="text-[11px] text-danger">{step.error}</p>
+                      ) : null}
+                    </div>
+                  ))
+                )}
               </div>
-            ))}
-          </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+                {executions.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    No workflow execution logs recorded yet.
+                  </p>
+                ) : (
+                  executions.map((ex) => (
+                    <button
+                      key={ex.id}
+                      type="button"
+                      onClick={async () => {
+                        const detail = await getExecutionById(ex.id);
+                        if (detail) setSelectedExecution(detail);
+                      }}
+                      className="flex w-full cursor-pointer flex-col gap-1 rounded-lg border border-border bg-background/60 p-3 text-left text-xs hover:border-primary/40"
+                    >
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="font-semibold text-foreground">
+                          {ex.workflowName} · {ex.contactName}
+                          {ex.isDryRun ? " (Dry Run)" : ""}
+                        </span>
+                        <StatusBadge
+                          label={ex.status}
+                          tone={
+                            ex.status === "SUCCESS"
+                              ? "success"
+                              : ex.status === "FAILED"
+                                ? "danger"
+                                : "warning"
+                          }
+                          withDot={false}
+                        />
+                      </div>
+                      <p className="text-muted-foreground">
+                        {ex.errorMessage ?? ex.triggerType}
+                      </p>
+                      <span className="text-[10.5px] text-tertiary">
+                        {new Date(ex.startedAt).toLocaleString()} · Depth {ex.depth}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+              {executionsTotalPages > 1 ? (
+                <div className="flex items-center justify-between border-t border-border pt-2 text-xs text-muted-foreground">
+                  <span>
+                    Page {executionsPage} of {executionsTotalPages}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={executionsPage <= 1}
+                      onClick={() =>
+                        setExecQuery((prev) => ({
+                          ...prev,
+                          page: Math.max(1, prev.page - 1),
+                        }))
+                      }
+                      className="h-7 text-xs"
+                    >
+                      Previous
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={executionsPage >= executionsTotalPages}
+                      onClick={() =>
+                        setExecQuery((prev) => ({
+                          ...prev,
+                          page: Math.min(executionsTotalPages, prev.page + 1),
+                        }))
+                      }
+                      className="h-7 text-xs"
+                    >
+                      Next
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
         </DialogContent>
       </Dialog>
 
@@ -547,14 +834,18 @@ export function AutomationWorkspace() {
           if (!open) setDeleteTarget(null);
         }}
         title={`Delete "${deleteTarget?.name ?? "workflow"}"?`}
-        description="Removes this workflow configuration from your demo workspace."
+        description="Removes this workflow configuration and its logs from your workspace."
         confirmLabel="Delete Workflow"
         destructive
-        onConfirm={() => {
+        onConfirm={async () => {
           if (!deleteTarget) return;
-          crmActions.deleteWorkflow(deleteTarget.id);
-          if (drawerWorkflowId === deleteTarget.id) setDrawerWorkflowId(null);
-          toast({ title: `Deleted "${deleteTarget.name}"`, tone: "info" });
+          const res = await deleteWorkflow(deleteTarget.id);
+          if (res.success) {
+            if (drawerWorkflowId === deleteTarget.id) setDrawerWorkflowId(null);
+            toast({ title: `Deleted "${deleteTarget.name}"`, tone: "info" });
+          } else {
+            toast({ title: "Delete failed", description: res.error, tone: "danger" });
+          }
         }}
       />
     </div>

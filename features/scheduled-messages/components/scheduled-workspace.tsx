@@ -27,7 +27,10 @@ import { StatsCard } from "@/components/shared/stats-card";
 import { StatusBadge, type StatusTone } from "@/components/shared/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { crmActions, useCrmState } from "@/lib/crm-store";
+import { FilterDropdown } from "@/components/shared/filter-dropdown";
+import { useCrmState } from "@/lib/crm-store";
+import { useScheduledMessages } from "../hooks/use-scheduled-messages";
+import type { ScheduledMessageStatusCode } from "../types/scheduled.types";
 import { useToast } from "@/providers/toast-provider";
 import { buildScheduledMessagesCsv } from "../services/scheduled.service";
 import { triggerCsvDownload, cn } from "@/lib/utils";
@@ -37,52 +40,47 @@ import type {
 } from "@/types/modules";
 
 const STATUS_TONE: Record<ScheduledMessageStatus, StatusTone> = {
+  Draft: "neutral",
   Upcoming: "success",
+  Scheduled: "info",
+  Queued: "warning",
+  Processing: "info",
   Sent: "info",
+  Delivered: "success",
+  Read: "success",
   Failed: "danger",
   Cancelled: "neutral",
 };
 
-type StatusTab = "All" | ScheduledMessageStatus;
-
 export function ScheduledWorkspace() {
-  const { scheduledMessages, contacts, groups, templates } = useCrmState();
+  const { contacts, groups, templates } = useCrmState();
   const { toast } = useToast();
+  const {
+    uiItems: filtered,
+    page,
+    totalCount,
+    totalPages,
+    kpis,
+    readiness,
+    query,
+    setQuery,
+    loading,
+    createScheduled,
+    updateScheduled,
+    cancelScheduled,
+    duplicateScheduled,
+    retryScheduled,
+  } = useScheduledMessages();
 
   const [viewMode, setViewMode] = useState<"table" | "calendar">("table");
-  const [statusTab, setStatusTab] = useState<StatusTab>("All");
-  const [search, setSearch] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [editingMsg, setEditingMsg] = useState<ScheduledMessage | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [cancelTarget, setCancelTarget] = useState<ScheduledMessage | null>(null);
 
-  const kpis = useMemo(
-    () => ({
-      total: scheduledMessages.length,
-      upcoming: scheduledMessages.filter((m) => m.status === "Upcoming").length,
-      sent: scheduledMessages.filter((m) => m.status === "Sent").length,
-      cancelled: scheduledMessages.filter((m) => m.status === "Cancelled").length,
-    }),
-    [scheduledMessages]
-  );
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return scheduledMessages.filter((m) => {
-      if (statusTab !== "All" && m.status !== statusTab) return false;
-      if (!q) return true;
-      return (
-        m.recipientName.toLowerCase().includes(q) ||
-        m.phoneNumber.toLowerCase().includes(q) ||
-        m.messagePreview.toLowerCase().includes(q)
-      );
-    });
-  }, [scheduledMessages, statusTab, search]);
-
   const activeMessage = useMemo(
-    () => scheduledMessages.find((m) => m.id === activeId) ?? null,
-    [scheduledMessages, activeId]
+    () => filtered.find((m) => m.id === activeId) ?? null,
+    [filtered, activeId]
   );
 
   const columns: DataTableColumn<ScheduledMessage>[] = [
@@ -174,7 +172,9 @@ export function ScheduledWorkspace() {
           >
             <Eye className="h-3.5 w-3.5" />
           </Button>
-          {m.status === "Upcoming" ? (
+          {m.status === "Upcoming" ||
+          m.status === "Draft" ||
+          m.status === "Scheduled" ? (
             <>
               <Button
                 variant="ghost"
@@ -199,12 +199,35 @@ export function ScheduledWorkspace() {
               </Button>
             </>
           ) : null}
+          {m.status === "Failed" ? (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={async () => {
+                const res = await retryScheduled(m.id);
+                if (res.success) {
+                  toast({ title: "Retry queued", tone: "success" });
+                } else {
+                  toast({ title: "Retry failed", description: res.error, tone: "danger" });
+                }
+              }}
+              aria-label="Retry failed schedule"
+              className="h-7 w-7 text-warning hover:text-warning"
+            >
+              <Copy className="h-3.5 w-3.5 hidden" />
+              <XCircle className="h-3.5 w-3.5 rotate-45" />
+            </Button>
+          ) : null}
           <Button
             variant="ghost"
             size="icon"
-            onClick={() => {
-              crmActions.duplicateScheduledMessage(m.id);
-              toast({ title: "Schedule duplicated", tone: "success" });
+            onClick={async () => {
+              const res = await duplicateScheduled(m.id);
+              if (res.success) {
+                toast({ title: "Schedule duplicated as Draft", tone: "success" });
+              } else {
+                toast({ title: "Duplicate failed", description: res.error, tone: "danger" });
+              }
             }}
             aria-label="Duplicate schedule"
             className="h-7 w-7"
@@ -220,10 +243,10 @@ export function ScheduledWorkspace() {
     <div className="space-y-5">
       <PageHeader
         title="Scheduled Messages"
-        description="Plan and manage messages scheduled for future delivery."
+        description="Plan and manage messages scheduled for future WhatsApp delivery."
         badge={
           <span className="inline-flex items-center rounded-md bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-            Demo Queue
+            {readiness.canScheduleLive ? "BullMQ Live Queue" : "Draft Mode"}
           </span>
         }
         actions={
@@ -276,32 +299,41 @@ export function ScheduledWorkspace() {
         }
       />
 
+      {!readiness.canScheduleLive && readiness.reason ? (
+        <div className="rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-xs text-foreground">
+          <p className="font-semibold">WhatsApp Scheduling Readiness</p>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            {readiness.reason}
+          </p>
+        </div>
+      ) : null}
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <StatsCard
           label="Total Scheduled"
           value={kpis.total}
-          helperText="All queued & past schedules"
+          helperText="All workspace schedules"
           icon={CalendarClock}
         />
         <StatsCard
-          label="Upcoming"
-          value={kpis.upcoming}
+          label="Scheduled / Queued"
+          value={kpis.scheduled}
           helperText="Awaiting scheduled window"
           icon={Clock}
           tone="success"
         />
         <StatsCard
-          label="Sent"
-          value={kpis.sent}
-          helperText="Completed demo dispatches"
+          label="Sent / Delivered"
+          value={kpis.sentOrDelivered}
+          helperText="Delivered via Meta Cloud API"
           icon={CheckCircle2}
           tone="success"
         />
         <StatsCard
-          label="Cancelled"
-          value={kpis.cancelled}
-          helperText="Cancelled before delivery"
+          label="Failed / Cancelled"
+          value={kpis.failed + kpis.cancelled}
+          helperText={`${kpis.failed} failed · ${kpis.cancelled} cancelled`}
           icon={XCircle}
         />
       </div>
@@ -317,52 +349,121 @@ export function ScheduledWorkspace() {
                 className="inline-flex flex-wrap rounded-md border border-border bg-background p-0.5"
               >
                 {(
-                  ["All", "Upcoming", "Sent", "Failed", "Cancelled"] as const
+                  [
+                    { label: "All", value: "ALL" },
+                    { label: "Draft", value: "DRAFT" },
+                    { label: "Scheduled", value: "SCHEDULED" },
+                    { label: "Sent", value: "SENT" },
+                    { label: "Delivered", value: "DELIVERED" },
+                    { label: "Read", value: "READ" },
+                    { label: "Failed", value: "FAILED" },
+                    { label: "Cancelled", value: "CANCELLED" },
+                  ] as const
                 ).map((tab) => (
                   <button
-                    key={tab}
+                    key={tab.value}
                     role="tab"
                     type="button"
-                    aria-selected={statusTab === tab}
-                    onClick={() => setStatusTab(tab)}
+                    aria-selected={query.status === tab.value}
+                    onClick={() =>
+                      setQuery((prev) => ({
+                        ...prev,
+                        status: tab.value as ScheduledMessageStatusCode | "ALL",
+                        page: 1,
+                      }))
+                    }
                     className={cn(
                       "rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
-                      statusTab === tab
+                      query.status === tab.value
                         ? "bg-card text-foreground shadow-xs"
                         : "text-muted-foreground hover:text-foreground"
                     )}
                   >
-                    {tab}
+                    {tab.label}
                   </button>
                 ))}
               </div>
               <SearchInput
-                value={search}
-                onChange={setSearch}
+                value={query.search}
+                onChange={(val) =>
+                  setQuery((prev) => ({ ...prev, search: val, page: 1 }))
+                }
                 placeholder="Search recipient, phone, or preview..."
                 ariaLabel="Search scheduled messages"
                 className="w-full sm:w-64"
+              />
+              <FilterDropdown
+                label="Type"
+                value={query.messageType}
+                onChange={(v) =>
+                  setQuery((prev) => ({
+                    ...prev,
+                    messageType: v as "ALL" | "TEMPLATE" | "SESSION_REPLY",
+                    page: 1,
+                  }))
+                }
+                options={[
+                  { value: "ALL", label: "All Types" },
+                  { value: "TEMPLATE", label: "Templates" },
+                  { value: "SESSION_REPLY", label: "Session Replies" },
+                ]}
               />
             </>
           }
         />
 
         {viewMode === "table" ? (
-          <DataTable
-            rows={filtered}
-            columns={columns}
-            getRowId={(m) => m.id}
-            onRowClick={(m) => setActiveId(m.id)}
-            ariaLabel="Scheduled messages table"
-            emptyState={
-              <EmptyState
-                icon={CalendarClock}
-                title="No scheduled messages"
-                description="Schedule a WhatsApp template or reply to see it queued here."
-                badgeText="Empty"
-              />
-            }
-          />
+          <>
+            <DataTable
+              rows={filtered}
+              columns={columns}
+              getRowId={(m) => m.id}
+              onRowClick={(m) => setActiveId(m.id)}
+              ariaLabel="Scheduled messages table"
+              emptyState={
+                <EmptyState
+                  icon={CalendarClock}
+                  title={loading ? "Loading schedules..." : "No scheduled messages"}
+                  description="Schedule a WhatsApp template or reply to see it queued here."
+                  badgeText={loading ? "Loading" : "Empty"}
+                />
+              }
+            />
+            {totalPages > 1 ? (
+              <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs text-muted-foreground">
+                <span>
+                  Page {page} of {totalPages} ({totalCount} total)
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={page <= 1}
+                    onClick={() =>
+                      setQuery((prev) => ({ ...prev, page: Math.max(1, prev.page - 1) }))
+                    }
+                    className="h-7 text-xs"
+                  >
+                    Previous
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={page >= totalPages}
+                    onClick={() =>
+                      setQuery((prev) => ({
+                        ...prev,
+                        page: Math.min(totalPages, prev.page + 1),
+                      }))
+                    }
+                    className="h-7 text-xs"
+                  >
+                    Next
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+          </>
         ) : (
           <CalendarView
             messages={filtered}
@@ -379,20 +480,56 @@ export function ScheduledWorkspace() {
         contacts={contacts}
         groups={groups}
         templates={templates}
-        onSave={(payload) => {
+        readiness={readiness}
+        onSave={async (payload) => {
           if (editingMsg) {
-            crmActions.updateScheduledMessage(editingMsg.id, payload);
-            toast({ title: "Scheduled message updated", tone: "success" });
-          } else {
-            crmActions.createScheduledMessage(payload);
-            toast({
-              title:
-                payload.status === "Sent"
-                  ? "Message logged as sent (Demo)"
-                  : "Message scheduled (Demo)",
-              description: `Target: ${payload.recipientName}`,
-              tone: "success",
+            const res = await updateScheduled({
+              id: editingMsg.id,
+              whatsappAccountId: payload.whatsappAccountId ?? null,
+              contactId: payload.contactId,
+              messageType:
+                payload.messageType === "Template" ? "TEMPLATE" : "SESSION_REPLY",
+              templateId: payload.templateId ?? null,
+              content: payload.messagePreview,
+              variableMappings: payload.variableMappings,
+              scheduledDate: payload.scheduledDate,
+              scheduledTime: payload.scheduledTime,
+              timezone: payload.timezone,
+              internalNotes: payload.internalNotes,
+              scheduleNow: payload.status !== "Draft",
             });
+            if (res.success) {
+              toast({ title: "Scheduled message updated", tone: "success" });
+            } else {
+              toast({ title: "Update failed", description: res.error, tone: "danger" });
+            }
+          } else if (payload.contactId) {
+            const res = await createScheduled({
+              whatsappAccountId: payload.whatsappAccountId ?? null,
+              contactId: payload.contactId,
+              messageType:
+                payload.messageType === "Template" ? "TEMPLATE" : "SESSION_REPLY",
+              templateId: payload.templateId ?? null,
+              content: payload.messagePreview,
+              variableMappings: payload.variableMappings,
+              scheduledDate: payload.scheduledDate,
+              scheduledTime: payload.scheduledTime,
+              timezone: payload.timezone,
+              internalNotes: payload.internalNotes,
+              saveAsDraft: payload.status === "Draft",
+            });
+            if (res.success) {
+              toast({
+                title:
+                  payload.status === "Draft"
+                    ? "Saved scheduled draft"
+                    : "Message scheduled",
+                description: `Target: ${payload.recipientName}`,
+                tone: "success",
+              });
+            } else {
+              toast({ title: "Schedule failed", description: res.error, tone: "danger" });
+            }
           }
         }}
       />
@@ -409,9 +546,21 @@ export function ScheduledWorkspace() {
           setModalOpen(true);
         }}
         onCancelRequest={(msg) => setCancelTarget(msg)}
-        onDuplicate={(msg) => {
-          crmActions.duplicateScheduledMessage(msg.id);
-          toast({ title: "Schedule duplicated", tone: "success" });
+        onDuplicate={async (msg) => {
+          const res = await duplicateScheduled(msg.id);
+          if (res.success) {
+            toast({ title: "Schedule duplicated as Draft", tone: "success" });
+          } else {
+            toast({ title: "Duplicate failed", description: res.error, tone: "danger" });
+          }
+        }}
+        onRetry={async (msg) => {
+          const res = await retryScheduled(msg.id);
+          if (res.success) {
+            toast({ title: "Retry enqueued", tone: "success" });
+          } else {
+            toast({ title: "Retry failed", description: res.error, tone: "danger" });
+          }
         }}
       />
 
@@ -425,10 +574,14 @@ export function ScheduledWorkspace() {
         description={`Stops scheduled delivery for ${cancelTarget?.recipientName ?? "this recipient"}.`}
         confirmLabel="Cancel Schedule"
         destructive
-        onConfirm={() => {
+        onConfirm={async () => {
           if (!cancelTarget) return;
-          crmActions.setScheduledMessageStatus(cancelTarget.id, "Cancelled");
-          toast({ title: "Scheduled message cancelled", tone: "info" });
+          const res = await cancelScheduled(cancelTarget.id);
+          if (res.success) {
+            toast({ title: "Scheduled message cancelled", tone: "info" });
+          } else {
+            toast({ title: "Cancel failed", description: res.error, tone: "danger" });
+          }
         }}
       />
     </div>

@@ -1,10 +1,18 @@
-import type { CampaignRecipientStatus, MessageStatus, Prisma } from "@prisma/client";
+import type {
+  CampaignRecipientStatus,
+  MessageStatus,
+  Prisma,
+  ScheduledMessageStatus,
+} from "@prisma/client";
 
 import { prisma } from "@/lib/prisma";
 import {
   isValidCampaignRecipientTransition,
   recalculateCampaignAnalyticsAndState,
 } from "@/server/queue/campaign-execution.service";
+import { isValidScheduledStatusTransition } from "@/server/queue/scheduled-execution.service";
+import { dispatchWorkflowTriggerEvent } from "@/server/queue/workflow-execution.service";
+import { invalidateAnalyticsCache } from "@/features/analytics/services/analytics.server.service";
 import { getWhatsAppEnvStatus } from "../meta/meta-whatsapp.config";
 import { mapInboundWebhookMessage } from "../meta/meta-whatsapp.mapper";
 import type {
@@ -263,17 +271,42 @@ export async function processInboundWebhookMessage(params: {
       });
     }
 
-    return { messageId: msg.id, conversationId: conversation.id };
+    return {
+      messageId: msg.id,
+      conversationId: conversation.id,
+      contactId: contact.id,
+      content: mapped.content,
+    };
   });
 
-  return { duplicate: false, ...result };
+  void dispatchWorkflowTriggerEvent({
+    organizationId: params.organizationId,
+    triggerType: "INBOUND_MESSAGE_RECEIVED",
+    triggerEventId: `inbound:${params.message.id}`,
+    contactId: result.contactId,
+    conversationId: result.conversationId,
+    messageContent: result.content,
+  }).catch(() => {});
+
+  invalidateAnalyticsCache(params.organizationId);
+
+  return {
+    duplicate: false,
+    messageId: result.messageId,
+    conversationId: result.conversationId,
+  };
 }
 
 export async function applyMetaStatusWebhookUpdate(params: {
   organizationId: string;
   eventId?: string;
   statusEvent: MetaWebhookStatusEvent;
-}): Promise<{ updated: boolean; messageId?: string; campaignRecipientId?: string }> {
+}): Promise<{
+  updated: boolean;
+  messageId?: string;
+  campaignRecipientId?: string;
+  scheduledMessageId?: string;
+}> {
   const statusMap: Record<string, MessageStatus | undefined> = {
     sent: "SENT",
     delivered: "DELIVERED",
@@ -293,20 +326,33 @@ export async function applyMetaStatusWebhookUpdate(params: {
     params.statusEvent.errors?.[0]?.title ??
     params.statusEvent.errors?.[0]?.message;
 
-  const [message, campaignRecipient] = await Promise.all([
-    prisma.message.findFirst({
-      where: {
-        organizationId: params.organizationId,
-        metaMessageId: params.statusEvent.id,
-      },
-    }),
-    prisma.campaignRecipient.findFirst({
-      where: {
-        metaMessageId: params.statusEvent.id,
-        campaign: { organizationId: params.organizationId },
-      },
-    }),
-  ]);
+  const [message, campaignRecipient, scheduledMessage, scheduledRecipient] =
+    await Promise.all([
+      prisma.message.findFirst({
+        where: {
+          organizationId: params.organizationId,
+          metaMessageId: params.statusEvent.id,
+        },
+      }),
+      prisma.campaignRecipient.findFirst({
+        where: {
+          metaMessageId: params.statusEvent.id,
+          campaign: { organizationId: params.organizationId },
+        },
+      }),
+      prisma.scheduledMessage.findFirst({
+        where: {
+          organizationId: params.organizationId,
+          metaMessageId: params.statusEvent.id,
+        },
+      }),
+      prisma.scheduledMessageRecipient.findFirst({
+        where: {
+          metaMessageId: params.statusEvent.id,
+          scheduledMessage: { organizationId: params.organizationId },
+        },
+      }),
+    ]);
 
   let updatedAny = false;
 
@@ -373,6 +419,66 @@ export async function applyMetaStatusWebhookUpdate(params: {
     }
   }
 
+  if (scheduledMessage) {
+    const nextScheduledStatus = nextStatus as ScheduledMessageStatus;
+    if (
+      isValidScheduledStatusTransition(
+        scheduledMessage.status,
+        nextScheduledStatus
+      )
+    ) {
+      await prisma.scheduledMessage.update({
+        where: { id: scheduledMessage.id },
+        data: {
+          status: nextScheduledStatus,
+          sentAt:
+            nextScheduledStatus === "SENT" && !scheduledMessage.sentAt
+              ? eventTime
+              : scheduledMessage.sentAt,
+          deliveredAt:
+            nextScheduledStatus === "DELIVERED"
+              ? eventTime
+              : scheduledMessage.deliveredAt,
+          readAt:
+            nextScheduledStatus === "READ"
+              ? eventTime
+              : scheduledMessage.readAt,
+          failedAt:
+            nextScheduledStatus === "FAILED"
+              ? eventTime
+              : scheduledMessage.failedAt,
+          errorCode: errCode ?? scheduledMessage.errorCode,
+          errorMessage: errMessage ?? scheduledMessage.errorMessage,
+        },
+      });
+      updatedAny = true;
+    }
+  }
+
+  if (
+    scheduledRecipient &&
+    isValidMessageStatusTransition(scheduledRecipient.status, nextStatus)
+  ) {
+    await prisma.scheduledMessageRecipient.update({
+      where: { id: scheduledRecipient.id },
+      data: {
+        status: nextStatus,
+        sentAt:
+          nextStatus === "SENT" && !scheduledRecipient.sentAt
+            ? eventTime
+            : scheduledRecipient.sentAt,
+        deliveredAt:
+          nextStatus === "DELIVERED" ? eventTime : scheduledRecipient.deliveredAt,
+        readAt: nextStatus === "READ" ? eventTime : scheduledRecipient.readAt,
+        failedAt:
+          nextStatus === "FAILED" ? eventTime : scheduledRecipient.failedAt,
+        errorCode: errCode ?? scheduledRecipient.errorCode,
+        errorMessage: errMessage ?? scheduledRecipient.errorMessage,
+      },
+    });
+    updatedAny = true;
+  }
+
   if (params.eventId) {
     await prisma.webhookEvent.updateMany({
       where: { id: params.eventId, processedAt: null },
@@ -380,9 +486,14 @@ export async function applyMetaStatusWebhookUpdate(params: {
     });
   }
 
+  if (updatedAny) {
+    invalidateAnalyticsCache(params.organizationId);
+  }
+
   return {
     updated: updatedAny,
     messageId: message?.id,
     campaignRecipientId: campaignRecipient?.id,
+    scheduledMessageId: scheduledMessage?.id,
   };
 }

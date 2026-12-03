@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { Copy, Edit3, ExternalLink, XCircle } from "lucide-react";
+import { Copy, Edit3, ExternalLink, RotateCcw, XCircle } from "lucide-react";
 import { ActivityTimeline } from "@/components/shared/activity-timeline";
 import { SideDrawer } from "@/components/shared/side-drawer";
 import { StatusBadge, type StatusTone } from "@/components/shared/status-badge";
@@ -13,8 +13,14 @@ import type {
 } from "@/types/modules";
 
 const STATUS_TONE: Record<ScheduledMessageStatus, StatusTone> = {
+  Draft: "neutral",
   Upcoming: "success",
+  Scheduled: "info",
+  Queued: "warning",
+  Processing: "info",
   Sent: "info",
+  Delivered: "success",
+  Read: "success",
   Failed: "danger",
   Cancelled: "neutral",
 };
@@ -26,6 +32,7 @@ interface ScheduledDetailsDrawerProps {
   onEdit: (msg: ScheduledMessage) => void;
   onCancelRequest: (msg: ScheduledMessage) => void;
   onDuplicate: (msg: ScheduledMessage) => void;
+  onRetry?: (msg: ScheduledMessage) => void;
 }
 
 export function ScheduledDetailsDrawer({
@@ -35,10 +42,14 @@ export function ScheduledDetailsDrawer({
   onEdit,
   onCancelRequest,
   onDuplicate,
+  onRetry,
 }: ScheduledDetailsDrawerProps) {
   if (!message) return null;
 
-  const isUpcoming = message.status === "Upcoming";
+  const isUpcoming =
+    message.status === "Draft" ||
+    message.status === "Upcoming" ||
+    message.status === "Scheduled";
 
   return (
     <SideDrawer
@@ -70,6 +81,17 @@ export function ScheduledDetailsDrawer({
               <Copy className="h-3.5 w-3.5" />
               Duplicate
             </Button>
+            {message.status === "Failed" && onRetry ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => onRetry(message)}
+                className="gap-1.5 text-xs"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Retry Dispatch
+              </Button>
+            ) : null}
             {isUpcoming ? (
               <>
                 <Button
@@ -143,6 +165,27 @@ export function ScheduledDetailsDrawer({
             <span className="text-muted-foreground">Timezone</span>
             <span className="text-foreground">{message.timezone}</span>
           </div>
+          {message.metaMessageId ? (
+            <div className="flex justify-between gap-2">
+              <span className="text-muted-foreground">Meta Message ID</span>
+              <span className="truncate font-mono text-[11px] text-foreground">
+                {message.metaMessageId}
+              </span>
+            </div>
+          ) : null}
+          {message.attemptCount && message.attemptCount > 0 ? (
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">Attempts</span>
+              <span className="tabular-nums text-foreground">
+                {message.attemptCount}
+              </span>
+            </div>
+          ) : null}
+          {message.errorMessage ? (
+            <div className="rounded border border-danger/30 bg-danger/10 p-2 text-[11px] text-danger">
+              {message.errorMessage}
+            </div>
+          ) : null}
         </div>
 
         {message.internalNotes ? (

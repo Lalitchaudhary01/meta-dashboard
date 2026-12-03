@@ -10,8 +10,11 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { scheduledMessageSchema, type ScheduledMessageFormValues } from "../schemas/scheduled.schema";
+import { SCHEDULED_TIMEZONES } from "../constants/scheduled.constants";
+import type { ScheduledReadiness } from "../types/scheduled.types";
 import { formatFullPhone } from "@/features/contacts";
 import { resolveGroupMembers } from "@/features/contact-groups";
+import { useCrmState } from "@/lib/crm-store";
 import { renderManagedTemplateBody } from "@/lib/utils";
 import { cn } from "@/lib/utils";
 import type { Contact, ContactGroup } from "@/types/crm";
@@ -24,6 +27,7 @@ interface ScheduleMessageModalProps {
   contacts: readonly Contact[];
   groups: readonly ContactGroup[];
   templates: readonly ManagedTemplate[];
+  readiness?: ScheduledReadiness;
   onSave: (payload: Omit<ScheduledMessage, "id" | "createdBy" | "activities">) => void;
 }
 
@@ -34,6 +38,7 @@ export function ScheduleMessageModal({
   contacts,
   groups,
   templates,
+  readiness,
   onSave,
 }: ScheduleMessageModalProps) {
   return (
@@ -41,7 +46,7 @@ export function ScheduleMessageModal({
       open={open}
       onOpenChange={onOpenChange}
       title={editingMessage ? "Edit Scheduled Message" : "Schedule WhatsApp Message"}
-      description="Plan a single or group WhatsApp delivery in Demo Mode."
+      description="Schedule a WhatsApp message with timezone-aware BullMQ delivery."
       maxWidthClass="max-w-2xl"
     >
       {open ? (
@@ -51,6 +56,7 @@ export function ScheduleMessageModal({
           contacts={contacts}
           groups={groups}
           templates={templates}
+          readiness={readiness}
           onClose={() => onOpenChange(false)}
           onSave={onSave}
         />
@@ -64,6 +70,7 @@ function ScheduleMessageFormContent({
   contacts,
   groups,
   templates,
+  readiness,
   onClose,
   onSave,
 }: {
@@ -71,6 +78,7 @@ function ScheduleMessageFormContent({
   contacts: readonly Contact[];
   groups: readonly ContactGroup[];
   templates: readonly ManagedTemplate[];
+  readiness?: ScheduledReadiness;
   onClose: () => void;
   onSave: ScheduleMessageModalProps["onSave"];
 }) {
@@ -121,12 +129,23 @@ function ScheduleMessageFormContent({
         },
   });
 
+  const { whatsappAccounts } = useCrmState();
+  const [whatsappAccountId, setWhatsappAccountId] = useState<string>(
+    editingMessage?.whatsappAccountId ??
+      whatsappAccounts.find((a) => a.connectionStatus === "Connected")?.id ??
+      whatsappAccounts[0]?.id ??
+      ""
+  );
+  const [saveAsDraftMode, setSaveAsDraftMode] = useState<boolean>(
+    editingMessage?.status === "Draft" ||
+      Boolean(readiness && !readiness.canScheduleLive)
+  );
+
   const recipientType = useWatch({ control: form.control, name: "recipientType" });
   const contactId = useWatch({ control: form.control, name: "contactId" });
   const groupId = useWatch({ control: form.control, name: "groupId" });
   const messageType = useWatch({ control: form.control, name: "messageType" });
   const templateId = useWatch({ control: form.control, name: "templateId" });
-  const scheduleMode = useWatch({ control: form.control, name: "scheduleMode" });
 
   const selectedTemplate = approvedTemplates.find((t) => t.id === templateId);
   const selectedContact = contacts.find((c) => c.id === contactId);
@@ -168,6 +187,7 @@ function ScheduleMessageFormContent({
       recipientType: values.recipientType,
       contactId: isGroup ? undefined : values.contactId,
       groupId: isGroup ? values.groupId : undefined,
+      whatsappAccountId: whatsappAccountId || undefined,
       recipientName,
       phoneNumber,
       messageType: values.messageType,
@@ -180,7 +200,7 @@ function ScheduleMessageFormContent({
       scheduledDate: values.scheduledDate,
       scheduledTime: values.scheduledTime,
       timezone: values.timezone,
-      status: values.scheduleMode === "once" ? "Sent" : "Upcoming",
+      status: saveAsDraftMode ? "Draft" : "Scheduled",
       internalNotes: values.internalNotes,
     });
     onClose();
@@ -188,14 +208,44 @@ function ScheduleMessageFormContent({
 
   return (
     <form onSubmit={form.handleSubmit(handleSubmit)} className="space-y-4">
+      {readiness && !readiness.canScheduleLive ? (
+        <div className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs text-foreground">
+          <p className="font-semibold">Live dispatch unavailable</p>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            {readiness.reason ??
+              "Configure Meta Cloud API credentials and REDIS_URL before scheduling live messages. You can still save schedules as Drafts."}
+          </p>
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="space-y-1 sm:col-span-2">
+          <label className="text-xs font-medium text-foreground">
+            WhatsApp Business Account
+          </label>
+          <Select
+            value={whatsappAccountId}
+            onChange={(e) => setWhatsappAccountId(e.target.value)}
+            className="text-xs"
+          >
+            {whatsappAccounts.length === 0 ? (
+              <option value="">Default Workspace WhatsApp Account</option>
+            ) : (
+              whatsappAccounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.displayName} ({acc.phoneNumber} · {acc.connectionStatus})
+                </option>
+              ))
+            )}
+          </Select>
+        </div>
+
         <div className="space-y-1">
           <label className="text-xs font-medium text-foreground">
             Recipient Target
           </label>
           <Select {...form.register("recipientType")} className="text-xs">
             <option value="contact">Individual Contact</option>
-            <option value="group">Contact Group / Segment</option>
           </Select>
         </div>
 
@@ -308,32 +358,42 @@ function ScheduleMessageFormContent({
       <div className="grid grid-cols-2 gap-2.5">
         <button
           type="button"
-          onClick={() => form.setValue("scheduleMode", "once")}
+          onClick={() => {
+            setSaveAsDraftMode(true);
+            form.setValue("scheduleMode", "later");
+          }}
           className={cn(
             "rounded-lg border p-2.5 text-left text-xs cursor-pointer",
-            scheduleMode === "once"
+            saveAsDraftMode
               ? "border-primary bg-primary-light/50"
               : "border-border"
           )}
         >
-          <p className="font-semibold text-foreground">Send Once (Immediate Demo)</p>
+          <p className="font-semibold text-foreground">Save as Draft</p>
           <p className="text-[11px] text-muted-foreground">
-            Log simulated delivery immediately.
+            Save configuration without enqueueing live dispatch.
           </p>
         </button>
         <button
           type="button"
-          onClick={() => form.setValue("scheduleMode", "later")}
+          disabled={Boolean(readiness && !readiness.canScheduleLive)}
+          onClick={() => {
+            setSaveAsDraftMode(false);
+            form.setValue("scheduleMode", "later");
+          }}
           className={cn(
-            "rounded-lg border p-2.5 text-left text-xs cursor-pointer",
-            scheduleMode === "later"
+            "rounded-lg border p-2.5 text-left text-xs",
+            readiness && !readiness.canScheduleLive
+              ? "cursor-not-allowed border-border opacity-55"
+              : "cursor-pointer",
+            !saveAsDraftMode
               ? "border-primary bg-primary-light/50"
               : "border-border"
           )}
         >
-          <p className="font-semibold text-foreground">Schedule for Later</p>
+          <p className="font-semibold text-foreground">Schedule Delivery</p>
           <p className="text-[11px] text-muted-foreground">
-            Queue for a specific date & time.
+            Queue timezone-aware BullMQ WhatsApp delivery.
           </p>
         </button>
       </div>
@@ -350,11 +410,11 @@ function ScheduleMessageFormContent({
         <div className="space-y-1">
           <label className="text-xs font-medium text-foreground">Timezone</label>
           <Select {...form.register("timezone")} className="text-xs">
-            <option value="Asia/Kolkata">Asia/Kolkata</option>
-            <option value="America/New_York">America/New_York</option>
-            <option value="Europe/London">Europe/London</option>
-            <option value="Asia/Dubai">Asia/Dubai</option>
-            <option value="UTC">UTC</option>
+            {SCHEDULED_TIMEZONES.map((tz) => (
+              <option key={tz} value={tz}>
+                {tz}
+              </option>
+            ))}
           </Select>
         </div>
       </div>
@@ -374,10 +434,12 @@ function ScheduleMessageFormContent({
           Cancel
         </Button>
         <Button type="submit" size="sm">
-          {editingMessage
-            ? "Save Schedule"
-            : scheduleMode === "once"
-              ? "Send Now (Demo)"
+          {saveAsDraftMode
+            ? editingMessage
+              ? "Save Draft"
+              : "Save as Draft"
+            : editingMessage
+              ? "Update Schedule"
               : "Schedule Message"}
         </Button>
       </div>

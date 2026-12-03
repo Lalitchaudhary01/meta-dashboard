@@ -20,6 +20,12 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { DEMO_AGENTS } from "@/config/crm-demo-data";
 import { workflowSchema } from "../schemas/automation.schema";
+import {
+  WORKFLOW_ACTIONS,
+  WORKFLOW_CONDITIONS,
+  WORKFLOW_TRIGGERS,
+} from "../constants/automation.constants";
+import { useCrmState } from "@/lib/crm-store";
 import { cn } from "@/lib/utils";
 import type {
   AutomationWorkflow,
@@ -32,33 +38,6 @@ import type {
   WorkflowTriggerType,
 } from "@/types/modules";
 
-const TRIGGER_OPTIONS: readonly WorkflowTriggerType[] = [
-  "Incoming WhatsApp Message",
-  "New Contact Created",
-  "Contact Added to Group",
-  "Keyword Detected",
-  "Scheduled Time",
-  "Webhook Event",
-];
-
-const CONDITION_OPTIONS: readonly WorkflowConditionType[] = [
-  "Contact Tag",
-  "Contact Group",
-  "Message Contains Keyword",
-  "Business Hours",
-  "Customer Status",
-  "Opt-in Status",
-];
-
-const ACTION_OPTIONS: readonly WorkflowActionType[] = [
-  "Send Template Message",
-  "Assign Conversation",
-  "Add Contact Tag",
-  "Remove Contact Tag",
-  "Add Internal Note",
-  "Wait / Delay",
-  "Send Notification",
-];
 
 interface WorkflowBuilderProps {
   initialWorkflow: AutomationWorkflow;
@@ -281,7 +260,7 @@ export function WorkflowBuilder({
               className="h-8 gap-1.5 text-xs"
             >
               <Play className="h-3.5 w-3.5 text-primary" />
-              <span>Simulate Run</span>
+              <span>Dry-Run Test</span>
             </Button>
           ) : null}
           <Button
@@ -321,14 +300,15 @@ export function WorkflowBuilder({
               Triggers
             </p>
             <div className="space-y-1">
-              {TRIGGER_OPTIONS.map((t) => (
+              {WORKFLOW_TRIGGERS.map((t) => (
                 <button
-                  key={t}
+                  key={t.code}
                   type="button"
-                  onClick={() => addNode("trigger", t)}
+                  onClick={() => addNode("trigger", t.code as WorkflowTriggerType)}
+                  title={t.description}
                   className="flex w-full items-center justify-between rounded-md border border-border bg-background/60 px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:border-primary/40 hover:bg-primary-light/30 cursor-pointer"
                 >
-                  <span className="truncate">{t}</span>
+                  <span className="truncate">{t.label}</span>
                   <Plus className="h-3 w-3 shrink-0 text-tertiary" />
                 </button>
               ))}
@@ -341,14 +321,14 @@ export function WorkflowBuilder({
               Conditions
             </p>
             <div className="space-y-1">
-              {CONDITION_OPTIONS.map((c) => (
+              {WORKFLOW_CONDITIONS.map((c) => (
                 <button
-                  key={c}
+                  key={c.code}
                   type="button"
-                  onClick={() => addNode("condition", c)}
+                  onClick={() => addNode("condition", c.code as WorkflowConditionType)}
                   className="flex w-full items-center justify-between rounded-md border border-border bg-background/60 px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:border-blue-400/50 hover:bg-accent cursor-pointer"
                 >
-                  <span className="truncate">{c}</span>
+                  <span className="truncate">{c.label}</span>
                   <Plus className="h-3 w-3 shrink-0 text-tertiary" />
                 </button>
               ))}
@@ -361,14 +341,19 @@ export function WorkflowBuilder({
               Actions & Delays
             </p>
             <div className="space-y-1">
-              {ACTION_OPTIONS.map((a) => (
+              {WORKFLOW_ACTIONS.map((a) => (
                 <button
-                  key={a}
+                  key={a.code}
                   type="button"
-                  onClick={() => addNode("action", a)}
+                  onClick={() =>
+                    addNode(
+                      a.kind === "delay" ? "delay" : "action",
+                      a.code as WorkflowActionType
+                    )
+                  }
                   className="flex w-full items-center justify-between rounded-md border border-border bg-background/60 px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:border-foreground/30 hover:bg-accent cursor-pointer"
                 >
-                  <span className="truncate">{a}</span>
+                  <span className="truncate">{a.label}</span>
                   <Plus className="h-3 w-3 shrink-0 text-tertiary" />
                 </button>
               ))}
@@ -383,7 +368,7 @@ export function WorkflowBuilder({
         >
           <p className="mb-4 text-[11px] font-medium text-tertiary">
             {previewMode
-              ? "Workflow Preview (Read-only Demo Simulation)"
+              ? "Workflow Preview (Read-only)"
               : "Click a node to edit settings · Add nodes from the left library"}
           </p>
 
@@ -450,40 +435,77 @@ export function WorkflowBuilder({
                 />
               </div>
 
-              {selectedNode.subtype === "Send Template Message" ? (
+              {selectedNode.subtype === "Send Template Message" ||
+              selectedNode.subtype === "SEND_WHATSAPP_TEMPLATE" ? (
                 <div className="space-y-1">
                   <label className="font-medium text-foreground">
                     Approved Template
                   </label>
                   <Select
-                    value={selectedNode.params.template ?? ""}
-                    onChange={(e) =>
+                    value={
+                      selectedNode.params.templateId ??
+                      approvedTemplates.find(
+                        (t) => t.name === selectedNode.params.template
+                      )?.id ??
+                      selectedNode.params.template ??
+                      ""
+                    }
+                    onChange={(e) => {
+                      const picked = approvedTemplates.find(
+                        (t) => t.id === e.target.value || t.name === e.target.value
+                      );
                       updateSelectedNode({
                         params: {
                           ...selectedNode.params,
-                          template: e.target.value,
+                          templateId: picked?.id ?? e.target.value,
+                          templateName: picked?.name ?? e.target.value,
+                          template: picked?.name ?? e.target.value,
                         },
-                        configSummary: `Template: ${e.target.value}`,
-                      })
-                    }
+                        configSummary: `Template: ${picked?.name ?? e.target.value}`,
+                      });
+                    }}
                     className="h-8 text-xs"
                   >
+                    <option value="">Select approved template...</option>
                     {approvedTemplates.map((tpl) => (
-                      <option key={tpl.id} value={tpl.name}>
-                        {tpl.name}
+                      <option key={tpl.id} value={tpl.id}>
+                        {tpl.name} ({tpl.language})
                       </option>
                     ))}
                   </Select>
                 </div>
-              ) : selectedNode.subtype === "Assign Conversation" ? (
+              ) : selectedNode.subtype === "SEND_TEXT_MESSAGE" ? (
                 <div className="space-y-1">
-                  <label className="font-medium text-foreground">Agent</label>
-                  <Select
-                    value={selectedNode.params.agent ?? DEMO_AGENTS[0]}
+                  <label className="font-medium text-foreground">
+                    Session Text Message (24h Window)
+                  </label>
+                  <Textarea
+                    rows={3}
+                    placeholder="Enter WhatsApp reply text..."
+                    value={selectedNode.params.message ?? selectedNode.params.content ?? ""}
                     onChange={(e) =>
                       updateSelectedNode({
                         params: {
                           ...selectedNode.params,
+                          message: e.target.value,
+                        },
+                        configSummary: e.target.value.slice(0, 60) || "Send text message",
+                      })
+                    }
+                    className="text-xs"
+                  />
+                </div>
+              ) : selectedNode.subtype === "Assign Conversation" ||
+                selectedNode.subtype === "ASSIGN_CONVERSATION" ? (
+                <div className="space-y-1">
+                  <label className="font-medium text-foreground">Agent</label>
+                  <Select
+                    value={selectedNode.params.agentId ?? selectedNode.params.agent ?? DEMO_AGENTS[0]}
+                    onChange={(e) =>
+                      updateSelectedNode({
+                        params: {
+                          ...selectedNode.params,
+                          agentId: e.target.value,
                           agent: e.target.value,
                         },
                         configSummary: `Assign to ${e.target.value}`,
@@ -491,14 +513,10 @@ export function WorkflowBuilder({
                     }
                     className="h-8 text-xs"
                   >
-                    {DEMO_AGENTS.map((a) => (
-                      <option key={a} value={a}>
-                        {a}
-                      </option>
-                    ))}
+                    <WorkflowAgentOptions />
                   </Select>
                 </div>
-              ) : selectedNode.kind === "delay" ? (
+              ) : selectedNode.subtype === "WAIT" || selectedNode.kind === "delay" ? (
                 <div className="space-y-1">
                   <label className="font-medium text-foreground">
                     Wait Duration
@@ -516,6 +534,7 @@ export function WorkflowBuilder({
                     }
                     className="h-8 text-xs"
                   >
+                    <option value="10 seconds">10 seconds</option>
                     <option value="15 minutes">15 minutes</option>
                     <option value="1 hour">1 hour</option>
                     <option value="2 hours">2 hours</option>
@@ -523,16 +542,87 @@ export function WorkflowBuilder({
                     <option value="48 hours">48 hours</option>
                   </Select>
                 </div>
+              ) : selectedNode.subtype === "ADD_CONTACT_TAG" ||
+                selectedNode.subtype === "REMOVE_CONTACT_TAG" ||
+                selectedNode.subtype === "CONTACT_TAG" ||
+                selectedNode.subtype === "MESSAGE_CONTENT" ||
+                selectedNode.subtype === "LEAD_STATUS" ? (
+                <div className="space-y-1">
+                  <label className="font-medium text-foreground">
+                    {selectedNode.subtype === "MESSAGE_CONTENT"
+                      ? "Keyword Match"
+                      : selectedNode.subtype === "LEAD_STATUS"
+                        ? "Target Lead Status (NEW, QUALIFIED, WON, LOST)"
+                        : "Tag Name"}
+                  </label>
+                  <Input
+                    value={selectedNode.params.tag ?? selectedNode.params.keyword ?? selectedNode.params.value ?? ""}
+                    onChange={(e) =>
+                      updateSelectedNode({
+                        params: {
+                          ...selectedNode.params,
+                          tag: e.target.value,
+                          keyword: e.target.value,
+                          value: e.target.value,
+                        },
+                        configSummary: `${selectedNode.subtype}: ${e.target.value}`,
+                      })
+                    }
+                    className="h-8 text-xs"
+                  />
+                </div>
+              ) : selectedNode.subtype === "ADD_CONTACT_TO_GROUP" ||
+                selectedNode.subtype === "CONTACT_GROUP" ? (
+                <WorkflowGroupSelector
+                  value={selectedNode.params.groupId ?? selectedNode.params.group ?? ""}
+                  onChange={(groupId, groupName) =>
+                    updateSelectedNode({
+                      params: {
+                        ...selectedNode.params,
+                        groupId,
+                      },
+                      configSummary: `Group: ${groupName || groupId}`,
+                    })
+                  }
+                />
+              ) : selectedNode.subtype === "UPDATE_CONVERSATION_STATUS" ||
+                selectedNode.subtype === "CONVERSATION_STATUS" ? (
+                <div className="space-y-1">
+                  <label className="font-medium text-foreground">
+                    Conversation Status
+                  </label>
+                  <Select
+                    value={selectedNode.params.status ?? selectedNode.params.value ?? "OPEN"}
+                    onChange={(e) =>
+                      updateSelectedNode({
+                        params: {
+                          ...selectedNode.params,
+                          status: e.target.value,
+                          value: e.target.value,
+                        },
+                        configSummary: `Status: ${e.target.value}`,
+                      })
+                    }
+                    className="h-8 text-xs"
+                  >
+                    <option value="OPEN">OPEN</option>
+                    <option value="CLOSED">CLOSED</option>
+                    <option value="ARCHIVED">ARCHIVED</option>
+                  </Select>
+                </div>
               ) : (
                 <div className="space-y-1">
                   <label className="font-medium text-foreground">
-                    Configuration Summary
+                    Value / Summary
                   </label>
                   <Textarea
                     rows={3}
-                    value={selectedNode.configSummary}
+                    value={selectedNode.params.value ?? selectedNode.configSummary}
                     onChange={(e) =>
-                      updateSelectedNode({ configSummary: e.target.value })
+                      updateSelectedNode({
+                        params: { ...selectedNode.params, value: e.target.value },
+                        configSummary: e.target.value,
+                      })
                     }
                     className="text-xs"
                   />
@@ -540,8 +630,9 @@ export function WorkflowBuilder({
               )}
 
               <p className="rounded-md border border-border bg-background/60 p-2.5 text-[11px] text-muted-foreground leading-relaxed">
-                Demo Mode: Automated execution and Meta Cloud API template
-                triggers are simulated locally.
+                Opt-in consent and WhatsApp 24h customer-care window policies are
+                enforced automatically. Use Dry-Run Test to validate node logic
+                without live dispatches.
               </p>
             </div>
           ) : (
@@ -551,6 +642,61 @@ export function WorkflowBuilder({
           )}
         </aside>
       </div>
+    </div>
+  );
+}
+
+function WorkflowAgentOptions() {
+  const { teamMembers } = useCrmState();
+  if (teamMembers.length === 0) {
+    return (
+      <>
+        {DEMO_AGENTS.map((a) => (
+          <option key={a} value={a}>
+            {a}
+          </option>
+        ))}
+      </>
+    );
+  }
+  return (
+    <>
+      <option value="">Select assignee...</option>
+      {teamMembers.map((tm) => (
+        <option key={tm.id} value={tm.id}>
+          {tm.name} ({tm.roleName})
+        </option>
+      ))}
+    </>
+  );
+}
+
+function WorkflowGroupSelector({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (groupId: string, groupName: string) => void;
+}) {
+  const { groups } = useCrmState();
+  return (
+    <div className="space-y-1">
+      <label className="font-medium text-foreground">Target Contact Group</label>
+      <Select
+        value={value}
+        onChange={(e) => {
+          const found = groups.find((g) => g.id === e.target.value);
+          onChange(e.target.value, found?.name ?? e.target.value);
+        }}
+        className="h-8 text-xs"
+      >
+        <option value="">Select group...</option>
+        {groups.map((g) => (
+          <option key={g.id} value={g.id}>
+            {g.name}
+          </option>
+        ))}
+      </Select>
     </div>
   );
 }
