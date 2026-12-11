@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { logStructured } from "@/lib/observability/logger";
 import { isDatabaseConfigured } from "@/lib/prisma";
 import {
   enqueueIdempotentJob,
@@ -7,7 +8,7 @@ import {
   QUEUE_NAMES,
 } from "@/server/queue";
 import { recordAndCheckDuplicateWebhookEvent } from "@/server/queue/processors";
-import { checkRateLimit } from "@/server/middleware/rate-limit";
+import { checkRateLimitDistributed } from "@/server/middleware/rate-limit";
 import {
   applyMetaStatusWebhookUpdate,
   getWebhookAppSecret,
@@ -33,13 +34,23 @@ export async function GET(request: NextRequest) {
   return new NextResponse(challenge, { status: 200 });
 }
 
+const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024; // 1 MB cap
+
 export async function POST(request: NextRequest) {
   const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
-  const rate = checkRateLimit(`webhook:meta:${ip}`, 300, 60_000);
+  const rate = await checkRateLimitDistributed(`webhook:meta:${ip}`, 300, 60_000);
   if (!rate.allowed) {
     return NextResponse.json(
       { error: "Rate limit exceeded" },
       { status: 429 }
+    );
+  }
+
+  const contentLength = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > MAX_WEBHOOK_BODY_BYTES) {
+    return NextResponse.json(
+      { error: "Webhook payload too large" },
+      { status: 413 }
     );
   }
 
@@ -56,9 +67,16 @@ export async function POST(request: NextRequest) {
 
   // Read exact raw body bytes BEFORE JSON parsing for HMAC-SHA256 verification
   const rawBody = await request.text();
+  if (Buffer.byteLength(rawBody, "utf8") > MAX_WEBHOOK_BODY_BYTES) {
+    return NextResponse.json(
+      { error: "Webhook payload too large" },
+      { status: 413 }
+    );
+  }
   const signature = request.headers.get("x-hub-signature-256");
 
   if (!verifyMetaWebhookSignature(rawBody, signature, appSecret)) {
+    logStructured("warn", "whatsapp.webhook_invalid_signature", { ip });
     return NextResponse.json(
       { error: "Invalid X-Hub-Signature-256 header" },
       { status: 401 }

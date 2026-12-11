@@ -1,5 +1,6 @@
 import { recordActivityLog, type AuthSessionContext } from "@/lib/auth";
 import {
+  ALL_SERVER_PERMISSION_KEYS,
   isAdminRoleName,
   isDisallowedRoleName,
   preventsSelfAdminLockout,
@@ -23,6 +24,26 @@ export async function createCustomRole(
     throw new Error("Super Admin role is not permitted in workspace RBAC.");
   }
 
+  const normalizedPermissions = Array.from(new Set(input.permissions));
+  const unknownPerm = normalizedPermissions.find(
+    (p) => !ALL_SERVER_PERMISSION_KEYS.includes(p)
+  );
+  if (unknownPerm) {
+    throw new Error(`Invalid or unrecognized permission key: ${unknownPerm}`);
+  }
+
+  const actorIsAdmin = ctx.roleNames.some(isAdminRoleName);
+  if (!actorIsAdmin) {
+    const unauthorizedPerm = normalizedPermissions.find(
+      (p) => !ctx.permissions.includes(p)
+    );
+    if (unauthorizedPerm) {
+      throw new Error(
+        `Privilege escalation blocked: cannot grant permission "${unauthorizedPerm}" that you do not hold.`
+      );
+    }
+  }
+
   const duplicate = await findOrganizationRoleByName(
     ctx.organizationId,
     input.name
@@ -35,7 +56,7 @@ export async function createCustomRole(
     organizationId: ctx.organizationId,
     name: input.name,
     description: input.description,
-    permissionKeys: input.permissions,
+    permissionKeys: normalizedPermissions,
   });
 
   await recordActivityLog(ctx, {
@@ -64,17 +85,37 @@ export async function updateRolePermissionsForOrg(
     throw new Error("Role not found in this organization.");
   }
 
-  if (isAdminRoleName(role.name) && !ctx.roleNames.some(isAdminRoleName)) {
+  const normalizedPermissions = Array.from(new Set(input.permissions));
+  const unknownPerm = normalizedPermissions.find(
+    (p) => !ALL_SERVER_PERMISSION_KEYS.includes(p)
+  );
+  if (unknownPerm) {
+    throw new Error(`Invalid or unrecognized permission key: ${unknownPerm}`);
+  }
+
+  const actorIsAdmin = ctx.roleNames.some(isAdminRoleName);
+  if (isAdminRoleName(role.name) && !actorIsAdmin) {
     throw new Error("Only an ADMIN can modify ADMIN role permissions.");
   }
 
-  if (!preventsSelfAdminLockout(role.name, input.permissions)) {
+  if (!actorIsAdmin) {
+    const unauthorizedPerm = normalizedPermissions.find(
+      (p) => !ctx.permissions.includes(p)
+    );
+    if (unauthorizedPerm) {
+      throw new Error(
+        `Privilege escalation blocked: cannot grant permission "${unauthorizedPerm}" that you do not hold.`
+      );
+    }
+  }
+
+  if (!preventsSelfAdminLockout(role.name, normalizedPermissions)) {
     throw new Error(
       "Critical Admin permissions cannot be revoked from the ADMIN role."
     );
   }
 
-  const count = await replaceRolePermissions(role.id, input.permissions);
+  const count = await replaceRolePermissions(role.id, normalizedPermissions);
 
   await recordActivityLog(ctx, {
     module: "Roles & Permissions",

@@ -5,6 +5,7 @@ import {
 } from "@prisma/client";
 
 import { recordActivityLog, type AuthSessionContext } from "@/lib/auth";
+import { dispatchConnectFlowEvent } from "@/features/api-webhooks/services/webhook-dispatcher.service";
 import {
   buildMetaTemplatePayload,
   createMetaTemplateForAccount,
@@ -679,6 +680,21 @@ export async function syncTemplateStatusForSession(
       refreshedDto = mapPrismaTemplateToDTO(refreshed);
       refreshedManaged = mapTemplateDTOToManagedTemplate(refreshedDto);
     }
+  }
+
+  if (result.updatedCount > 0) {
+    void dispatchConnectFlowEvent({
+      organizationId: ctx.organizationId,
+      eventType: "template.status_updated",
+      externalEventId: `tpl:${params.templateId ?? ctx.organizationId}:sync:${Date.now()}`,
+      data: {
+        templateId: params.templateId ?? null,
+        name: refreshedDto?.name ?? null,
+        status: refreshedDto?.status ?? null,
+        syncedCount: result.syncedCount,
+        updatedCount: result.updatedCount,
+      },
+    }).catch(() => {});
   }
 
   await recordActivityLog(ctx, {

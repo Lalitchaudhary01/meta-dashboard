@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
+import { connection } from "next/server";
 
 import { OverviewDashboard } from "@/features/overview";
 import { DashboardOverviewSkeleton } from "@/components/shared/loading-skeleton";
@@ -15,6 +16,7 @@ export const metadata: Metadata = {
 };
 
 async function OverviewLoader() {
+  await connection();
   if (isDatabaseConfigured()) {
     const ctx = await getSessionContext();
     if (ctx) {

@@ -246,7 +246,10 @@ export function buildContactsCsv(contacts: readonly Contact[]): string {
     "Created Date",
   ].join(",");
 
-  const escapeCell = (val: string) => `"${val.replace(/"/g, '""')}"`;
+  const sanitizeFormulaCell = (val: string) =>
+    /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+  const escapeCell = (val: string) =>
+    `"${sanitizeFormulaCell(val).replace(/"/g, '""')}"`;
 
   const lines = contacts.map((c) =>
     [

@@ -12,7 +12,9 @@ import {
 } from "@/server/queue/campaign-execution.service";
 import { isValidScheduledStatusTransition } from "@/server/queue/scheduled-execution.service";
 import { dispatchWorkflowTriggerEvent } from "@/server/queue/workflow-execution.service";
+import { dispatchConnectFlowEvent } from "@/features/api-webhooks/services/webhook-dispatcher.service";
 import { invalidateAnalyticsCache } from "@/features/analytics/services/analytics.server.service";
+import { recordInboundMessageUsage } from "@/features/billing/services/usage-enforcement.service";
 import { getWhatsAppEnvStatus } from "../meta/meta-whatsapp.config";
 import { mapInboundWebhookMessage } from "../meta/meta-whatsapp.mapper";
 import type {
@@ -195,7 +197,9 @@ export async function processInboundWebhookMessage(params: {
       },
     });
 
+    let conversationCreated = false;
     if (!conversation) {
+      conversationCreated = true;
       conversation = await tx.conversation.create({
         data: {
           organizationId: params.organizationId,
@@ -274,10 +278,36 @@ export async function processInboundWebhookMessage(params: {
     return {
       messageId: msg.id,
       conversationId: conversation.id,
+      conversationCreated,
       contactId: contact.id,
       content: mapped.content,
     };
   });
+
+  if (result.conversationCreated) {
+    void dispatchConnectFlowEvent({
+      organizationId: params.organizationId,
+      eventType: "conversation.created",
+      externalEventId: `conv:${result.conversationId}:created`,
+      data: {
+        conversationId: result.conversationId,
+        contactId: result.contactId,
+      },
+    }).catch(() => {});
+  }
+
+  void dispatchConnectFlowEvent({
+    organizationId: params.organizationId,
+    eventType: "message.received",
+    externalEventId: `inbound:${params.message.id}`,
+    data: {
+      messageId: result.messageId,
+      conversationId: result.conversationId,
+      contactId: result.contactId,
+      content: result.content,
+      providerMessageId: params.message.id,
+    },
+  }).catch(() => {});
 
   void dispatchWorkflowTriggerEvent({
     organizationId: params.organizationId,
@@ -289,6 +319,10 @@ export async function processInboundWebhookMessage(params: {
   }).catch(() => {});
 
   invalidateAnalyticsCache(params.organizationId);
+  void recordInboundMessageUsage({
+    organizationId: params.organizationId,
+    idempotencyKey: `in:${result.messageId}`,
+  }).catch(() => {});
 
   return {
     duplicate: false,
@@ -355,6 +389,18 @@ export async function applyMetaStatusWebhookUpdate(params: {
     ]);
 
   let updatedAny = false;
+  const statusToWebhookEvent: Partial<
+    Record<
+      MessageStatus,
+      "message.sent" | "message.delivered" | "message.read" | "message.failed"
+    >
+  > = {
+    SENT: "message.sent",
+    DELIVERED: "message.delivered",
+    READ: "message.read",
+    FAILED: "message.failed",
+  };
+  const whEvent = statusToWebhookEvent[nextStatus];
 
   if (message && isValidMessageStatusTransition(message.status, nextStatus)) {
     await prisma.$transaction([
@@ -382,6 +428,24 @@ export async function applyMetaStatusWebhookUpdate(params: {
       }),
     ]);
     updatedAny = true;
+
+    if (whEvent) {
+      void dispatchConnectFlowEvent({
+        organizationId: params.organizationId,
+        eventType: whEvent,
+        externalEventId: `msg:${message.id}:${whEvent}:${params.statusEvent.id}`,
+        data: {
+          messageId: message.id,
+          conversationId: message.conversationId,
+          contactId: message.contactId,
+          metaMessageId: params.statusEvent.id,
+          status: nextStatus,
+          errorCode: errCode ?? null,
+          errorMessage: errMessage ?? null,
+          timestamp: eventTime.toISOString(),
+        },
+      }).catch(() => {});
+    }
   }
 
   if (campaignRecipient) {
@@ -477,6 +541,23 @@ export async function applyMetaStatusWebhookUpdate(params: {
       },
     });
     updatedAny = true;
+
+    if (whEvent) {
+      void dispatchConnectFlowEvent({
+        organizationId: params.organizationId,
+        eventType: whEvent,
+        externalEventId: `sch_rec:${scheduledRecipient.id}:${whEvent}:${params.statusEvent.id}`,
+        data: {
+          scheduledMessageId: scheduledRecipient.scheduledMessageId,
+          contactId: scheduledRecipient.contactId,
+          metaMessageId: params.statusEvent.id,
+          status: nextStatus,
+          errorCode: errCode ?? null,
+          errorMessage: errMessage ?? null,
+          timestamp: eventTime.toISOString(),
+        },
+      }).catch(() => {});
+    }
   }
 
   if (params.eventId) {

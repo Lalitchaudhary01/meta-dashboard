@@ -90,7 +90,12 @@ export async function resendInvitationAction(input: unknown) {
       ).replace(/\/$/, "");
       const inviteUrl = `${appUrl}/invite/${encodeURIComponent(rawToken)}`;
 
-      if (process.env.INVITATION_WEBHOOK_URL) {
+      if (
+        process.env.INVITATION_WEBHOOK_URL &&
+        (await import("@/lib/security/url-safety")).isSafePublicHttpsUrl(
+          process.env.INVITATION_WEBHOOK_URL
+        )
+      ) {
         void fetch(process.env.INVITATION_WEBHOOK_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -265,8 +270,35 @@ export async function bulkUpdateMemberRoleAction(input: unknown) {
           id: { in: parsed.memberIds },
           userId: { not: ctx.userId },
         },
-        select: { id: true },
+        include: {
+          userRoles: { include: { role: { select: { name: true } } } },
+        },
       });
+
+      const actorIsAdmin = ctx.roleNames.some(isAdminRoleName);
+      const anyTargetIsAdmin = members.some((m) =>
+        m.userRoles.some((ur) => isAdminRoleName(ur.role.name))
+      );
+
+      if (anyTargetIsAdmin && !actorIsAdmin) {
+        throw new Error("Only an ADMIN can modify another ADMIN member.");
+      }
+
+      if (anyTargetIsAdmin && !isAdminRoleName(role.name)) {
+        const allActiveAdmins = await prisma.organizationMember.count({
+          where: {
+            organizationId: ctx.organizationId,
+            status: "ACTIVE",
+            id: { notIn: members.map((m) => m.id) },
+            userRoles: { some: { role: { name: { equals: "ADMIN", mode: "insensitive" } } } },
+          },
+        });
+        if (allActiveAdmins === 0) {
+          throw new Error(
+            "Cannot bulk-demote the last remaining active ADMIN in the organization."
+          );
+        }
+      }
 
       await prisma.$transaction(async (tx) => {
         for (const m of members) {

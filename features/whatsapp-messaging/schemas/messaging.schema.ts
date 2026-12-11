@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { validateWhatsAppMediaAttachment } from "@/lib/security/url-safety";
 
 export const sendTextMessageSchema = z.object({
   conversationId: z.string().uuid("Invalid conversation ID"),
@@ -19,22 +20,37 @@ export const sendTemplateMessageSchema = z.object({
   replyToMessageId: z.string().uuid().optional(),
 });
 
-export const sendMediaMessageSchema = z.object({
-  conversationId: z.string().uuid("Invalid conversation ID"),
-  mediaType: z.enum(["IMAGE", "VIDEO", "AUDIO", "DOCUMENT"]),
-  fileName: z.string().trim().min(1, "File name is required").max(200),
-  mimeType: z.string().trim().min(3).max(120),
-  fileSize: z.number().int().positive().max(100 * 1024 * 1024),
-  mediaUrl: z
-    .string()
-    .trim()
-    .url("Provide an HTTPS media URL for Meta Cloud API delivery")
-    .optional(),
-  mediaId: z.string().trim().min(1).optional(),
-  storageKey: z.string().trim().min(1).optional(),
-  caption: z.string().trim().max(1024).optional(),
-  replyToMessageId: z.string().uuid().optional(),
-});
+export const sendMediaMessageSchema = z
+  .object({
+    conversationId: z.string().uuid("Invalid conversation ID"),
+    mediaType: z.enum(["IMAGE", "VIDEO", "AUDIO", "DOCUMENT"]),
+    fileName: z.string().trim().min(1, "File name is required").max(200),
+    mimeType: z.string().trim().min(3).max(120),
+    fileSize: z.number().int().positive().max(100 * 1024 * 1024),
+    mediaUrl: z
+      .string()
+      .trim()
+      .url("Provide an HTTPS media URL for Meta Cloud API delivery")
+      .optional(),
+    mediaId: z.string().trim().min(1).optional(),
+    storageKey: z.string().trim().min(1).optional(),
+    caption: z.string().trim().max(1024).optional(),
+    replyToMessageId: z.string().uuid().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const check = validateWhatsAppMediaAttachment({
+      fileName: data.fileName,
+      mimeType: data.mimeType,
+      mediaUrl: data.mediaUrl,
+    });
+    if (!check.valid) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["fileName"],
+        message: check.reason ?? "Unsupported or unsafe media attachment.",
+      });
+    }
+  });
 
 export const sendLocationMessageSchema = z.object({
   conversationId: z.string().uuid("Invalid conversation ID"),

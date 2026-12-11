@@ -18,3 +18,32 @@ if (process.env.NODE_ENV !== "production") {
   globalForPrisma.prisma = prisma;
 }
 
+/**
+ * Verifies live PostgreSQL connectivity cleanly and measures roundtrip query latency.
+ */
+export async function checkDatabaseHealth(): Promise<{
+  configured: boolean;
+  connected: boolean;
+  latencyMs: number | null;
+}> {
+  const configured = isDatabaseConfigured();
+  if (!configured) {
+    return { configured: false, connected: false, latencyMs: null };
+  }
+
+  const startedAt = Date.now();
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    return {
+      configured: true,
+      connected: true,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+    };
+  } catch {
+    return {
+      configured: true,
+      connected: false,
+      latencyMs: null,
+    };
+  }
+}

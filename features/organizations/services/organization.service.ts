@@ -18,6 +18,7 @@ import { clampSessionTimeoutMinutes } from "@/lib/auth/session-cookie";
 import { isAdminRoleName } from "@/lib/permissions";
 import { isDatabaseConfigured, prisma } from "@/lib/prisma";
 import { appendAuditLog, appendSecurityEvent } from "@/server/services/audit.service";
+import { assertCanAddTeamMember } from "@/features/billing/services/usage-enforcement.service";
 import {
   countActiveAdminMembersExcluding,
   createOrganizationForExistingUser,
@@ -216,6 +217,8 @@ export async function inviteMemberToOrganization(
     throw new Error("Only an organization ADMIN can invite or assign the ADMIN role.");
   }
 
+  await assertCanAddTeamMember(ctx.organizationId);
+
   const emailLower = input.email.toLowerCase();
   const existingMember = await prisma.organizationMember.findFirst({
     where: {
@@ -262,7 +265,12 @@ export async function inviteMemberToOrganization(
   ).replace(/\/$/, "");
   const inviteUrl = `${appUrl}/invite/${encodeURIComponent(rawInviteToken)}`;
 
-  if (process.env.INVITATION_WEBHOOK_URL) {
+  if (
+    process.env.INVITATION_WEBHOOK_URL &&
+    (await import("@/lib/security/url-safety")).isSafePublicHttpsUrl(
+      process.env.INVITATION_WEBHOOK_URL
+    )
+  ) {
     void fetch(process.env.INVITATION_WEBHOOK_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

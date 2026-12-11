@@ -16,7 +16,37 @@ import {
   signSessionCookieValue,
   verifySignedSessionCookie,
 } from "../lib/auth/session-cookie";
+import {
+  isPrivateOrReservedHost,
+  isSafeLogoDataUrlOrHttps,
+  isSafePublicHttpsUrl,
+  resolveSafeSameOriginRedirectUrl,
+  validateWhatsAppMediaAttachment,
+} from "../lib/security/url-safety";
+import {
+  createApiKeySchema,
+  createWebhookEndpointSchema,
+  updateWebhookEventsSchema,
+  webhookFormSchema,
+} from "../features/api-webhooks/schemas/developers.schema";
+import {
+  buildSystemActorPermissionsForApiKey,
+  formatMaskedApiKeyPrefix,
+  resolveApiKeyExpiryDate,
+  resolveApiKeyStatus,
+} from "../features/api-webhooks/services/api-key.service";
+import {
+  calculateWebhookRetryDelayMs,
+  classifyWebhookResponseStatus,
+  signConnectFlowWebhookPayload,
+  verifyConnectFlowWebhookSignature,
+} from "../features/api-webhooks/services/webhook-dispatcher.service";
+import { CONNECTFLOW_WEBHOOK_EVENT_CATALOG } from "../features/api-webhooks/constants/webhook-events";
+import { buildConnectFlowOpenApiSpec } from "../app/api/v1/openapi.json/route";
+import { checkRateLimitDistributed } from "../server/middleware/rate-limit";
 import { isSameOriginHost } from "../lib/auth/session";
+import { validateRuntimeEnvironment } from "../lib/config/env";
+import { sanitizeLogMeta } from "../lib/observability/logger";
 import {
   DEFAULT_ROLE_DEFINITIONS,
   SYSTEM_ROLE_NAMES,
@@ -173,6 +203,28 @@ import {
   generateExcelXmlExport,
   sanitizeSpreadsheetCell,
 } from "../features/analytics/services/export.service";
+import {
+  DEFAULT_CONFIGURABLE_PLANS,
+  PLAN_TIER_RANK,
+} from "../features/billing/constants/plans.constants";
+import {
+  billingInfoSchema,
+  createCheckoutSessionSchema,
+} from "../features/billing/schemas/billing.schema";
+import {
+  buildVerifiedInvoiceHtmlDocument,
+  calculateInvoiceTaxBreakdown,
+} from "../features/billing/services/invoice.service";
+import {
+  evaluateQuotaUtilization,
+  isSubscriptionEntitled,
+} from "../features/billing/services/usage-enforcement.service";
+import {
+  getPaymentProviderConfig,
+  normalizePaymentWebhookPayload,
+  verifyRazorpayWebhookSignature,
+  verifyStripeWebhookSignature,
+} from "../server/integrations/payments";
 
 const TEST_AES_KEY =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -2169,4 +2221,652 @@ test("Analytics: timezone-aware date boundaries, status distinction, latencies, 
   assert.equal(hasPermission(analystRole.permissions, "reports.export"), true);
   assert.equal(hasPermission(managerRole.permissions, "reports.export"), true);
   assert.equal(hasPermission(adminRole.permissions, "reports.export"), true);
+});
+
+test("Billing & SaaS Subscriptions: plans, GST invoices, payment webhook signatures, quota checks & RBAC", () => {
+  // 1. Configurable plan hierarchy (FREE -> STARTER -> GROWTH -> BUSINESS -> ENTERPRISE)
+  assert.equal(DEFAULT_CONFIGURABLE_PLANS.length, 5);
+  assert.ok(PLAN_TIER_RANK.FREE < PLAN_TIER_RANK.STARTER);
+  assert.ok(PLAN_TIER_RANK.STARTER < PLAN_TIER_RANK.GROWTH);
+  assert.ok(PLAN_TIER_RANK.GROWTH < PLAN_TIER_RANK.BUSINESS);
+  assert.ok(PLAN_TIER_RANK.BUSINESS < PLAN_TIER_RANK.ENTERPRISE);
+  const ent = DEFAULT_CONFIGURABLE_PLANS.find((p) => p.code === "ENTERPRISE")!;
+  assert.equal(ent.isCustomPricing, true);
+
+  // 2. Billing & GSTIN / PIN Zod validation
+  const validGstProfile = billingInfoSchema.safeParse({
+    billingContact: "Aarav Mehta",
+    billingEmail: "finance@acme.in",
+    businessName: "Acme Corp",
+    legalName: "Acme Technologies Pvt Ltd",
+    gstin: "27ABCDE1234F1Z5",
+    billingAddress: "Suite 402, BKC",
+    state: "Maharashtra",
+    pinCode: "400051",
+    country: "India",
+    currency: "INR (₹)",
+    taxRatePercent: 18,
+  });
+  assert.equal(validGstProfile.success, true);
+
+  const invalidGstProfile = billingInfoSchema.safeParse({
+    billingContact: "Aarav Mehta",
+    billingEmail: "finance@acme.in",
+    businessName: "Acme Corp",
+    gstin: "INVALID_GSTIN",
+    billingAddress: "Suite 402, BKC",
+    pinCode: "000001",
+    country: "India",
+    currency: "INR (₹)",
+  });
+  assert.equal(invalidGstProfile.success, false);
+
+  assert.equal(
+    createCheckoutSessionSchema.safeParse({
+      planCode: "STARTER",
+      billingInterval: "ANNUAL",
+    }).success,
+    true
+  );
+
+  // 3. GST tax breakdown & verified PAID invoice restriction
+  const tax = calculateInvoiceTaxBreakdown({
+    subtotal: 1499,
+    taxRatePercent: 18,
+  });
+  assert.equal(tax.subtotal, 1499);
+  assert.equal(tax.taxAmount, 269.82);
+  assert.equal(tax.totalAmount, 1768.82);
+
+  assert.throws(() =>
+    buildVerifiedInvoiceHtmlDocument({
+      id: "inv-draft",
+      invoiceNumber: "CF-DRAFT-1",
+      billingPeriod: "2026-12",
+      subtotal: 1499,
+      taxRatePercent: 18,
+      taxAmount: 269.82,
+      taxLabel: "GST",
+      amount: 1768.82,
+      currency: "INR",
+      status: "PENDING",
+      legalNameSnapshot: "Acme Pvt Ltd",
+      gstinSnapshot: "27ABCDE1234F1Z5",
+      stateSnapshot: "Maharashtra",
+      pinCodeSnapshot: "400051",
+      transactionRef: null,
+      notes: null,
+      lineItems: [{ description: "Starter Plan", quantity: "1", amount: 1499 }],
+      issuedAt: "2026-12-03T10:00:00Z",
+      dueAt: "2026-12-03T10:00:00Z",
+      paidAt: null,
+      canDownload: false,
+    })
+  );
+
+  const paidHtml = buildVerifiedInvoiceHtmlDocument({
+    id: "inv-paid",
+    invoiceNumber: "CF-202612-ABCDEF",
+    billingPeriod: "2026-12-03 -> 2027-01-02",
+    subtotal: 1499,
+    taxRatePercent: 18,
+    taxAmount: 269.82,
+    taxLabel: "GST",
+    amount: 1768.82,
+    currency: "INR",
+    status: "PAID",
+    legalNameSnapshot: "Acme Pvt Ltd",
+    gstinSnapshot: "27ABCDE1234F1Z5",
+    stateSnapshot: "Maharashtra",
+    pinCodeSnapshot: "400051",
+    transactionRef: "pay_123456",
+    notes: null,
+    lineItems: [{ description: "Starter Plan (MONTHLY)", quantity: "1", amount: 1499 }],
+    issuedAt: "2026-12-03T10:00:00Z",
+    dueAt: "2026-12-03T10:00:00Z",
+    paidAt: "2026-12-03T10:05:00Z",
+    canDownload: true,
+  });
+  assert.ok(paidHtml.includes("27ABCDE1234F1Z5"));
+  assert.ok(paidHtml.includes("1768.82"));
+
+  // 4. Payment config reports missing env safely; HMAC webhook signatures & normalizers
+  const prevProvider = process.env.PAYMENT_PROVIDER;
+  delete process.env.PAYMENT_PROVIDER;
+  const cfgDisabled = getPaymentProviderConfig();
+  assert.equal(cfgDisabled.configured, false);
+  assert.ok(cfgDisabled.missingKeys.includes("PAYMENT_PROVIDER"));
+  if (prevProvider !== undefined) process.env.PAYMENT_PROVIDER = prevProvider;
+
+  const rzpSecret = "rzp_test_webhook_secret_123";
+  const rzpBody = JSON.stringify({
+    account_id: "acc_1",
+    event: "payment.captured",
+    created_at: 1733220000,
+    payload: {
+      payment: {
+        entity: {
+          id: "pay_999",
+          order_id: "order_999",
+          amount: 176882,
+          currency: "INR",
+          method: "upi",
+          notes: {
+            organizationId: "org-123",
+            planCode: "STARTER",
+            billingInterval: "MONTHLY",
+          },
+        },
+      },
+    },
+  });
+  const rzpSig = createHmac("sha256", rzpSecret).update(rzpBody).digest("hex");
+  assert.equal(verifyRazorpayWebhookSignature(rzpBody, rzpSig, rzpSecret), true);
+  assert.equal(verifyRazorpayWebhookSignature(rzpBody, "0".repeat(64), rzpSecret), false);
+  const rzpNorm = normalizePaymentWebhookPayload("razorpay", rzpBody);
+  assert.equal(rzpNorm.eventType, "PAYMENT_CAPTURED");
+  assert.equal(rzpNorm.organizationId, "org-123");
+  assert.equal(rzpNorm.amount, 1768.82);
+
+  const stripeSecret = "whsec_test_123";
+  const stripeTs = 1733220000;
+  const stripeBody = JSON.stringify({
+    id: "evt_1",
+    type: "invoice.payment_failed",
+    data: {
+      object: {
+        id: "in_1",
+        subscription: "sub_1",
+        amount_total: 399900,
+        currency: "inr",
+        last_payment_error: { message: "Card declined" },
+        metadata: { organizationId: "org-456", planCode: "GROWTH" },
+      },
+    },
+  });
+  const stripeSigDigest = createHmac("sha256", stripeSecret)
+    .update(`${stripeTs}.${stripeBody}`)
+    .digest("hex");
+  assert.equal(
+    verifyStripeWebhookSignature(
+      stripeBody,
+      `t=${stripeTs},v1=${stripeSigDigest}`,
+      stripeSecret,
+      { nowSeconds: stripeTs + 10 }
+    ),
+    true
+  );
+  // Reject replay outside tolerance window
+  assert.equal(
+    verifyStripeWebhookSignature(
+      stripeBody,
+      `t=${stripeTs},v1=${stripeSigDigest}`,
+      stripeSecret,
+      { nowSeconds: stripeTs + 900 }
+    ),
+    false
+  );
+  const stripeNorm = normalizePaymentWebhookPayload("stripe", stripeBody);
+  assert.equal(stripeNorm.eventType, "PAYMENT_FAILED");
+  assert.equal(stripeNorm.failureReason, "Card declined");
+
+  // 5. Subscription entitlement, grace period & quota enforcement calculations
+  const now = new Date("2026-12-03T10:00:00Z");
+  assert.equal(
+    isSubscriptionEntitled({ status: "ACTIVE", gracePeriodEndsAt: null, now }),
+    true
+  );
+  assert.equal(
+    isSubscriptionEntitled({ status: "TRIALING", gracePeriodEndsAt: null, now }),
+    true
+  );
+  assert.equal(
+    isSubscriptionEntitled({
+      status: "PAST_DUE",
+      gracePeriodEndsAt: new Date("2026-12-05T10:00:00Z"),
+      now,
+    }),
+    true
+  );
+  assert.equal(
+    isSubscriptionEntitled({
+      status: "PAST_DUE",
+      gracePeriodEndsAt: new Date("2026-12-01T10:00:00Z"),
+      now,
+    }),
+    false
+  );
+  assert.equal(
+    isSubscriptionEntitled({ status: "CANCELLED", gracePeriodEndsAt: null, now }),
+    false
+  );
+
+  const q80 = evaluateQuotaUtilization({ used: 400, limit: 500, requestedDelta: 50 });
+  assert.equal(q80.allowed, true);
+  assert.equal(q80.warningReached, true);
+  assert.equal(q80.remaining, 100);
+
+  const qOver = evaluateQuotaUtilization({ used: 490, limit: 500, requestedDelta: 20 });
+  assert.equal(qOver.allowed, false);
+
+  // 6. RBAC billing permissions
+  const agentRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  const analystRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ANALYST")!;
+  const managerRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "MANAGER")!;
+  const adminRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+
+  assert.equal(hasPermission(agentRole.permissions, "billing.view"), false);
+  assert.equal(hasPermission(analystRole.permissions, "billing.manage"), false);
+  assert.equal(hasPermission(managerRole.permissions, "billing.view"), true);
+  assert.equal(hasPermission(managerRole.permissions, "billing.manage"), true);
+  assert.equal(hasPermission(adminRole.permissions, "billing.manage"), true);
+});
+
+test("Phase 10 Security Hardening: CSRF origin checks, SSRF blockers, open redirects, upload guards, CSV injection & rate limits", async () => {
+  // 1. CSRF / Origin / Referer / Sec-Fetch-Site validation
+  assert.equal(
+    isSameOriginHost(null, "app.connectflow.io", "https://app.connectflow.io", {
+      secFetchSite: "cross-site",
+    }),
+    false
+  );
+  assert.equal(
+    isSameOriginHost(null, "app.connectflow.io", "https://app.connectflow.io", {
+      refererHeader: "https://evil.example.com/attack.html",
+      secFetchSite: "same-site",
+    }),
+    false
+  );
+  assert.equal(
+    isSameOriginHost(null, "app.connectflow.io", "https://app.connectflow.io", {
+      refererHeader: "https://app.connectflow.io/dashboard",
+      secFetchSite: "same-origin",
+    }),
+    true
+  );
+  assert.equal(
+    isSameOriginHost("https://evil.com", "app.connectflow.io", "https://app.connectflow.io"),
+    false
+  );
+
+  // 2. SSRF Protection on Webhooks & Public URLs
+  const ssrfTargets = [
+    "https://localhost/webhook",
+    "https://127.0.0.1/webhook",
+    "https://169.254.169.254/latest/meta-data/",
+    "https://10.0.0.12/internal",
+    "https://172.16.5.4/internal",
+    "https://192.168.1.50/router",
+    "https://0x7f000001/hex-loopback",
+    "https://[::1]/ipv6-loopback",
+    "https://[::ffff:127.0.0.1]/v4-mapped",
+    "https://user:pass@hooks.example.com/hook",
+    "http://hooks.example.com/insecure-scheme",
+    "https://redis/internal-service",
+  ];
+  for (const target of ssrfTargets) {
+    assert.equal(
+      isSafePublicHttpsUrl(target),
+      false,
+      `Expected SSRF target to be rejected: ${target}`
+    );
+  }
+  assert.equal(isPrivateOrReservedHost("metadata.google.internal"), true);
+  assert.equal(isSafePublicHttpsUrl("https://hooks.acme.com/whatsapp"), true);
+
+  assert.equal(
+    webhookFormSchema.safeParse({
+      name: "Cloud Metadata Probe",
+      endpointUrl: "https://169.254.169.254/latest/meta-data/",
+      enabled: true,
+    }).success,
+    false
+  );
+  assert.equal(
+    webhookFormSchema.safeParse({
+      name: "Production CRM Webhook",
+      endpointUrl: "https://webhooks.acme-crm.com/connectflow",
+      enabled: true,
+    }).success,
+    true
+  );
+
+  // 3. Open Redirect validation on checkout redirects
+  assert.equal(
+    resolveSafeSameOriginRedirectUrl(
+      "/dashboard/billing?ok=1",
+      "https://app.connectflow.io",
+      "/dashboard/billing"
+    ),
+    "https://app.connectflow.io/dashboard/billing?ok=1"
+  );
+  assert.equal(
+    resolveSafeSameOriginRedirectUrl(
+      "https://app.connectflow.io/dashboard/billing?paid=true",
+      "https://app.connectflow.io",
+      "/dashboard/billing"
+    ),
+    "https://app.connectflow.io/dashboard/billing?paid=true"
+  );
+  assert.throws(() =>
+    resolveSafeSameOriginRedirectUrl(
+      "https://evil.com/phishing",
+      "https://app.connectflow.io",
+      "/dashboard/billing"
+    )
+  );
+  assert.throws(() =>
+    resolveSafeSameOriginRedirectUrl(
+      "//evil.com/protocol-relative",
+      "https://app.connectflow.io",
+      "/dashboard/billing"
+    )
+  );
+
+  // 4. Logo SVG XSS & Media attachment validation
+  assert.equal(
+    isSafeLogoDataUrlOrHttps("data:image/svg+xml;base64,PHN2Zy8+"),
+    false
+  );
+  assert.equal(isSafeLogoDataUrlOrHttps("javascript:alert(1)"), false);
+  assert.equal(isSafeLogoDataUrlOrHttps("https://127.0.0.1/logo.png"), false);
+  assert.equal(
+    isSafeLogoDataUrlOrHttps("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="),
+    true
+  );
+
+  assert.equal(
+    validateWhatsAppMediaAttachment({
+      fileName: "payload.svg",
+      mimeType: "image/svg+xml",
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateWhatsAppMediaAttachment({
+      fileName: "malware.exe",
+      mimeType: "application/x-msdownload",
+    }).valid,
+    false
+  );
+  assert.equal(
+    sendMediaMessageSchema.safeParse({
+      conversationId: "550e8400-e29b-41d4-a716-446655440000",
+      mediaType: "DOCUMENT",
+      fileName: "phish.html",
+      mimeType: "text/html",
+      fileSize: 1024,
+      mediaUrl: "https://cdn.acme.com/phish.html",
+    }).success,
+    false
+  );
+  assert.equal(
+    sendMediaMessageSchema.safeParse({
+      conversationId: "550e8400-e29b-41d4-a716-446655440000",
+      mediaType: "DOCUMENT",
+      fileName: "brochure.pdf",
+      mimeType: "application/pdf",
+      fileSize: 2048,
+      mediaUrl: "https://cdn.acme.com/brochure.pdf",
+    }).success,
+    true
+  );
+
+  // 5. CSV Formula Injection (CWE-1236) neutralization
+  const injectedCsv = buildContactsCsv([
+    {
+      id: "c1",
+      name: "=CMD|' /C calc'!A0",
+      countryCode: "+91",
+      phone: "9876543210",
+      email: "test@example.com",
+      company: "@SUM(1+1)",
+      city: "-2+3",
+      country: "India",
+      tags: ["VIP"],
+      groupIds: [],
+      optInStatus: "opted_in",
+      optInSource: "Web",
+      optInUpdatedAt: "2026-12-01",
+      leadStatus: "new",
+      createdAt: "2026-12-01",
+      lastInteractionAt: "2026-12-01",
+      notes: [],
+      activities: [],
+    },
+  ]);
+  assert.ok(injectedCsv.includes(`"'=CMD|' /C calc'!A0"`));
+  assert.ok(injectedCsv.includes(`"'@SUM(1+1)"`));
+  assert.ok(injectedCsv.includes(`"'-2+3"`));
+
+  // 6. Webhook HMAC validation rejects tampered payload & invalid signatures
+  const secret = "test_webhook_secret_32bytes_value";
+  const body = JSON.stringify({ object: "whatsapp_business_account", entry: [] });
+  const validSig = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+  assert.equal(verifyMetaWebhookSignature(body, validSig, secret), true);
+  assert.equal(verifyMetaWebhookSignature(body + " ", validSig, secret), false);
+  assert.equal(verifyMetaWebhookSignature(body, null, secret), false);
+
+  // 7. Distributed rate limiter enforcement
+  const key = `phase10:rl:${randomBytes(6).toString("hex")}`;
+  const r1 = await checkRateLimitDistributed(key, 2, 60_000);
+  const r2 = await checkRateLimitDistributed(key, 2, 60_000);
+  const r3 = await checkRateLimitDistributed(key, 2, 60_000);
+  assert.equal(r1.allowed, true);
+  assert.equal(r2.allowed, true);
+  assert.equal(r3.allowed, false);
+});
+
+test("Phase 11 API & Webhooks: API key lifecycle, scopes, HMAC timestamped signing, replay & retry logic, OpenAPI & RBAC", () => {
+  // 1. API key prefix masking & status lifecycle
+  const rawKey = generateSecureToken("cf_live");
+  assert.ok(rawKey.startsWith("cf_live_"));
+  const prefix = formatMaskedApiKeyPrefix(rawKey);
+  assert.ok(prefix.includes("••••"));
+  assert.notEqual(prefix, rawKey);
+  assert.equal(sha256Hex(rawKey).length, 64);
+
+  const pastDate = new Date(Date.now() - 60_000);
+  const futureDate = resolveApiKeyExpiryDate("30_days");
+  assert.ok(futureDate && futureDate.getTime() > Date.now());
+  assert.equal(resolveApiKeyExpiryDate("never"), null);
+
+  assert.equal(
+    resolveApiKeyStatus({ revokedAt: null, expiresAt: futureDate }),
+    "ACTIVE"
+  );
+  assert.equal(
+    resolveApiKeyStatus({ revokedAt: new Date(), expiresAt: futureDate }),
+    "REVOKED"
+  );
+  assert.equal(
+    resolveApiKeyStatus({ revokedAt: null, expiresAt: pastDate }),
+    "EXPIRED"
+  );
+
+  // 2. Scope validation & permission mapping
+  assert.equal(
+    createApiKeySchema.safeParse({
+      name: "ERP Sync Key",
+      expiration: "90_days",
+      permissions: ["contacts.read", "messages.send"],
+    }).success,
+    true
+  );
+  assert.equal(
+    createApiKeySchema.safeParse({
+      name: "Bad Scope Key",
+      expiration: "90_days",
+      permissions: ["superadmin.root"],
+    }).success,
+    false
+  );
+
+  const perms = buildSystemActorPermissionsForApiKey(["contacts.read", "messages.send"]);
+  assert.ok(perms.includes("contacts.view"));
+  assert.ok(perms.includes("inbox.messages.send"));
+  assert.equal(perms.includes("contacts.delete"), false);
+
+  // 3. Outbound webhook signing & replay window tolerance
+  const signingSecret = generateSecureToken("whsec");
+  const payload = JSON.stringify({
+    id: "evt_01",
+    event: "contact.created",
+    data: { contactId: "c_123" },
+  });
+  const nowSec = 1_800_000_000;
+  const { signatureHeader } = signConnectFlowWebhookPayload(
+    payload,
+    signingSecret,
+    nowSec
+  );
+
+  assert.equal(
+    verifyConnectFlowWebhookSignature(payload, signatureHeader, signingSecret, {
+      nowSeconds: nowSec + 60,
+      toleranceSeconds: 300,
+    }),
+    true
+  );
+  // Reject stale replay beyond 300s tolerance
+  assert.equal(
+    verifyConnectFlowWebhookSignature(payload, signatureHeader, signingSecret, {
+      nowSeconds: nowSec + 450,
+      toleranceSeconds: 300,
+    }),
+    false
+  );
+  // Reject tampered body
+  assert.equal(
+    verifyConnectFlowWebhookSignature(`${payload} `, signatureHeader, signingSecret, {
+      nowSeconds: nowSec + 10,
+      toleranceSeconds: 300,
+    }),
+    false
+  );
+
+  // 4. Webhook schema SSRF & Event Catalog checks
+  assert.equal(CONNECTFLOW_WEBHOOK_EVENT_CATALOG.length >= 16, true);
+  assert.equal(
+    createWebhookEndpointSchema.safeParse({
+      name: "Analytics Receiver",
+      endpointUrl: "https://webhooks.partner-app.com/connectflow",
+      events: ["contact.created", "message.delivered", "payment.succeeded"],
+      enabled: true,
+    }).success,
+    true
+  );
+  assert.equal(
+    createWebhookEndpointSchema.safeParse({
+      name: "Internal Metadata Probe",
+      endpointUrl: "https://169.254.169.254/latest/meta-data",
+      events: ["contact.created"],
+      enabled: true,
+    }).success,
+    false
+  );
+  assert.equal(
+    updateWebhookEventsSchema.safeParse({
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      events: ["unknown.event"],
+    }).success,
+    false
+  );
+
+  // 5. Delivery status classification & exponential backoff with jitter
+  assert.deepEqual(classifyWebhookResponseStatus(200), {
+    delivered: true,
+    retryable: false,
+  });
+  assert.deepEqual(classifyWebhookResponseStatus(429), {
+    delivered: false,
+    retryable: true,
+  });
+  assert.deepEqual(classifyWebhookResponseStatus(503), {
+    delivered: false,
+    retryable: true,
+  });
+  assert.deepEqual(classifyWebhookResponseStatus(404), {
+    delivered: false,
+    retryable: false,
+  });
+  assert.deepEqual(classifyWebhookResponseStatus(302), {
+    delivered: false,
+    retryable: false,
+  });
+
+  const delayA1 = calculateWebhookRetryDelayMs(1, 250);
+  const delayA3 = calculateWebhookRetryDelayMs(3, 250);
+  assert.equal(delayA1, 5250);
+  assert.equal(delayA3, 20250);
+
+  // 6. OpenAPI specification & RBAC permission checks
+  const spec = buildConnectFlowOpenApiSpec("https://app.connectflow.io");
+  assert.equal(spec.openapi, "3.1.0");
+  assert.ok(spec.paths["/contacts"]);
+  assert.ok(spec.paths["/messages"]);
+  assert.ok(spec.paths["/campaigns"]);
+
+  const adminRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+  const agentRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  assert.equal(hasPermission(adminRole.permissions, "integrations.api.manage"), true);
+  assert.equal(hasPermission(adminRole.permissions, "integrations.webhooks.manage"), true);
+  assert.equal(hasPermission(agentRole.permissions, "integrations.api.manage"), false);
+  assert.equal(hasPermission(agentRole.permissions, "integrations.webhooks.manage"), false);
+});
+
+test("Phase 12 Production Infrastructure: runtime env validation, secret checks, and log redaction", () => {
+  // 1. Rejects missing DB, weak AUTH_SECRET, zero ENCRYPTION_KEY, HTTP/localhost URL in production
+  const badProd = validateRuntimeEnvironment({
+    NODE_ENV: "production",
+    DATABASE_URL: "invalid-db",
+    AUTH_SECRET: "short",
+    ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000",
+    NEXT_PUBLIC_APP_URL: "http://localhost:3000",
+    REDIS_URL: "http://not-redis:6379",
+    PAYMENT_PROVIDER: "stripe",
+  });
+  assert.equal(badProd.valid, false);
+  assert.ok(badProd.errors.some((e) => e.key === "DATABASE_URL"));
+  assert.ok(badProd.errors.some((e) => e.key === "AUTH_SECRET"));
+  assert.ok(badProd.errors.some((e) => e.key === "ENCRYPTION_KEY"));
+  assert.ok(badProd.errors.some((e) => e.key === "NEXT_PUBLIC_APP_URL"));
+  assert.ok(badProd.errors.some((e) => e.key === "REDIS_URL"));
+  assert.ok(badProd.errors.some((e) => e.key === "PAYMENT_*"));
+
+  // 2. Accepts valid production configuration
+  const validProd = validateRuntimeEnvironment({
+    NODE_ENV: "production",
+    DATABASE_URL: "postgresql://user:pass@db.example.com:5432/connectflow?sslmode=require",
+    AUTH_SECRET: "9f8e7d6c5b4a39281726354453627180a1b2c3d4e5f6",
+    ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    NEXT_PUBLIC_APP_URL: "https://app.connectflow.io",
+    REDIS_URL: "rediss://default:secret@redis.example.com:6380",
+    WHATSAPP_API_VERSION: "v21.0",
+    WHATSAPP_ACCESS_TOKEN: "EAAB_live_token",
+    WHATSAPP_APP_SECRET: "wa_app_secret",
+    WHATSAPP_VERIFY_TOKEN: "wa_verify_token",
+    WHATSAPP_BUSINESS_ACCOUNT_ID: "123456789",
+    WHATSAPP_PHONE_NUMBER_ID: "987654321",
+    PAYMENT_PROVIDER: "stripe",
+    PAYMENT_API_SECRET: "sk_test_example",
+    PAYMENT_WEBHOOK_SECRET: "whsec_example",
+  });
+  assert.equal(validProd.valid, true);
+  assert.equal(validProd.errors.length, 0);
+  assert.equal(validProd.subsystems.database, true);
+  assert.equal(validProd.subsystems.redis, true);
+  assert.equal(validProd.subsystems.whatsapp, true);
+  assert.equal(validProd.subsystems.payments, true);
+
+  // 3. Log sanitization redacts secrets, Bearer tokens, and connection strings
+  const sanitized = sanitizeLogMeta({
+    authorization: "Bearer cf_live_secret123",
+    accessToken: "EAAB_super_secret",
+    msg: "Failed connecting to postgres://admin:superpass@db.prisma.io:5432/postgres using cf_live_abc123",
+  }) as Record<string, string>;
+  assert.equal(sanitized.authorization, "[REDACTED]");
+  assert.equal(sanitized.accessToken, "[REDACTED]");
+  assert.equal(sanitized.msg.includes("superpass"), false);
+  assert.equal(sanitized.msg.includes("cf_live_abc123"), false);
 });

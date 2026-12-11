@@ -7,6 +7,7 @@ import {
   validateAndSyncMetaAccount,
 } from "@/server/integrations/whatsapp";
 import { isRedisConfigured } from "@/server/queue";
+import { assertCanCreateWhatsAppAccount } from "@/features/billing/services/usage-enforcement.service";
 import {
   createWhatsAppAccountRecord,
   findWhatsAppAccountByIdInOrg,
@@ -77,6 +78,8 @@ export async function createWhatsAppAccountForSession(
   const rawToken = parsed.accessToken?.trim() || "";
   const encryptedToken = rawToken ? encryptSecret(rawToken) : null;
 
+  await assertCanCreateWhatsAppAccount(ctx.organizationId);
+
   const created = await createWhatsAppAccountRecord({
     organizationId: ctx.organizationId,
     businessName: parsed.businessName,
@@ -128,6 +131,8 @@ export async function updateWhatsAppAccountForSession(
 
   const rawToken = parsed.accessToken?.trim() || "";
   const encryptedToken = rawToken ? encryptSecret(rawToken) : null;
+
+  await assertCanCreateWhatsAppAccount(ctx.organizationId);
 
   await prisma.$transaction(async (tx) => {
     await tx.whatsAppAccount.update({

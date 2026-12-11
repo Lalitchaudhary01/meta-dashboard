@@ -1,9 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { RotateCcw, ServerCrash } from "lucide-react";
+import { RefreshCw, RotateCcw, ServerCrash } from "lucide-react";
 
-import { AnalyticsRangePicker } from "@/components/shared/analytics-range-picker";
 import { DataTable, type DataTableColumn } from "@/components/shared/data-table";
 import { DataTableToolbar } from "@/components/shared/data-table-toolbar";
 import { EmptyState } from "@/components/shared/empty-state";
@@ -13,52 +12,18 @@ import { SideDrawer } from "@/components/shared/side-drawer";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import type { ApiRequestLog } from "@/types/admin";
-import type { AnalyticsRangeSelection } from "@/types/modules";
+import type { ApiRequestLogDTO } from "../types/developers.types";
 
 interface ApiLogsTabProps {
-  apiLogs: readonly ApiRequestLog[];
+  apiLogs: readonly ApiRequestLogDTO[];
+  loading?: boolean;
+  onRefresh: () => void;
 }
 
-const REFERENCE_TODAY = "2026-12-02";
-
-function subtractDaysIso(baseIso: string, days: number): string {
-  const date = new Date(`${baseIso}T00:00:00Z`);
-  date.setUTCDate(date.getUTCDate() - days);
-  return date.toISOString().slice(0, 10);
-}
-
-function matchesRange(dateIso: string, range: AnalyticsRangeSelection): boolean {
-  switch (range.preset) {
-    case "today":
-      return dateIso === REFERENCE_TODAY;
-    case "yesterday":
-      return dateIso === subtractDaysIso(REFERENCE_TODAY, 1);
-    case "this_month":
-      return dateIso >= `${REFERENCE_TODAY.slice(0, 7)}-01`;
-    case "last_month":
-      return dateIso >= subtractDaysIso(REFERENCE_TODAY, 60);
-    case "last_7_days":
-      return dateIso >= subtractDaysIso(REFERENCE_TODAY, 6);
-    case "last_30_days":
-      return dateIso >= subtractDaysIso(REFERENCE_TODAY, 29);
-    case "last_90_days":
-      return dateIso >= subtractDaysIso(REFERENCE_TODAY, 89);
-    case "custom": {
-      if (range.custom?.from && dateIso < range.custom.from) return false;
-      if (range.custom?.to && dateIso > range.custom.to) return false;
-      return true;
-    }
-  }
-}
-
-export function ApiLogsTab({ apiLogs }: ApiLogsTabProps) {
+export function ApiLogsTab({ apiLogs, loading, onRefresh }: ApiLogsTabProps) {
   const [search, setSearch] = useState("");
   const [methodFilter, setMethodFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
-  const [range, setRange] = useState<AnalyticsRangeSelection>({
-    preset: "last_30_days",
-  });
   const [activeLogId, setActiveLogId] = useState<string | null>(null);
 
   const activeLog = useMemo(
@@ -70,27 +35,26 @@ export function ApiLogsTab({ apiLogs }: ApiLogsTabProps) {
     const q = search.trim().toLowerCase();
     return apiLogs.filter((log) => {
       if (methodFilter !== "all" && log.method !== methodFilter) return false;
-      if (statusFilter === "success" && (log.status < 200 || log.status >= 300)) {
+      if (
+        statusFilter === "success" &&
+        (log.statusCode < 200 || log.statusCode >= 400)
+      ) {
         return false;
       }
-      if (statusFilter === "error" && log.status < 400) return false;
-      if (!matchesRange(log.dateIso, range)) return false;
+      if (statusFilter === "error" && log.statusCode < 400) return false;
       if (!q) return true;
       return (
         log.requestId.toLowerCase().includes(q) ||
         log.endpoint.toLowerCase().includes(q) ||
-        String(log.status).includes(q)
+        String(log.statusCode).includes(q)
       );
     });
-  }, [apiLogs, search, methodFilter, statusFilter, range]);
+  }, [apiLogs, search, methodFilter, statusFilter]);
 
   const hasFilters =
-    Boolean(search.trim()) ||
-    methodFilter !== "all" ||
-    statusFilter !== "all" ||
-    range.preset !== "last_30_days";
+    Boolean(search.trim()) || methodFilter !== "all" || statusFilter !== "all";
 
-  const columns: DataTableColumn<ApiRequestLog>[] = [
+  const columns: DataTableColumn<ApiRequestLogDTO>[] = [
     {
       id: "requestId",
       header: "Request ID",
@@ -104,7 +68,7 @@ export function ApiLogsTab({ apiLogs }: ApiLogsTabProps) {
       id: "method",
       header: "Method",
       render: (row) => (
-        <Badge variant="outline" className="font-mono text-[11px]">
+        <Badge variant="outline" className="font-mono text-[10px]">
           {row.method}
         </Badge>
       ),
@@ -113,62 +77,45 @@ export function ApiLogsTab({ apiLogs }: ApiLogsTabProps) {
       id: "endpoint",
       header: "Endpoint",
       render: (row) => (
-        <span className="font-mono text-xs text-foreground">
-          {row.endpoint}
-        </span>
+        <span className="font-mono text-xs text-foreground">{row.endpoint}</span>
       ),
     },
     {
-      id: "status",
+      id: "statusCode",
       header: "Status",
       render: (row) => (
         <StatusBadge
-          label={`HTTP ${row.status}`}
-          tone={row.status >= 200 && row.status < 300 ? "success" : "danger"}
+          label={`HTTP ${row.statusCode}`}
+          tone={
+            row.statusCode >= 200 && row.statusCode < 300
+              ? "success"
+              : row.statusCode >= 500
+                ? "danger"
+                : "warning"
+          }
           withDot
         />
       ),
     },
     {
       id: "durationMs",
-      header: "Duration",
+      header: "Latency",
       align: "right",
       headerClassName: "hidden md:table-cell",
-      cellClassName: "hidden md:table-cell",
+      cellClassName: "hidden md:table-cell text-muted-foreground",
       render: (row) => (
-        <span className="font-mono text-xs tabular-nums text-muted-foreground">
-          {row.durationMs} ms
-        </span>
+        <span className="tabular-nums text-xs">{row.durationMs}ms</span>
       ),
     },
     {
-      id: "timestamp",
+      id: "createdAt",
       header: "Timestamp",
       headerClassName: "hidden lg:table-cell",
-      cellClassName: "hidden lg:table-cell",
+      cellClassName: "hidden lg:table-cell text-muted-foreground",
       render: (row) => (
-        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-          {row.timestamp}
+        <span className="text-xs">
+          {row.createdAt.replace("T", " ").slice(0, 19)}
         </span>
-      ),
-    },
-    {
-      id: "inspect",
-      header: "Error / Details",
-      align: "right",
-      render: (row) => (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-7 px-2 text-xs"
-          onClick={(e) => {
-            e.stopPropagation();
-            setActiveLogId(row.id);
-          }}
-        >
-          Inspect
-        </Button>
       ),
     },
   ];
@@ -181,20 +128,19 @@ export function ApiLogsTab({ apiLogs }: ApiLogsTabProps) {
             <SearchInput
               value={search}
               onChange={setSearch}
-              placeholder="Search request ID or endpoint..."
-              ariaLabel="Search API logs"
-              className="w-full sm:w-64"
+              placeholder="Search request ID, endpoint, HTTP status..."
+              className="w-full sm:w-72"
             />
             <FilterDropdown
               label="Method"
               value={methodFilter}
               onChange={setMethodFilter}
               options={[
-                { label: "All methods", value: "all" },
-                { label: "GET", value: "GET" },
-                { label: "POST", value: "POST" },
-                { label: "PATCH", value: "PATCH" },
-                { label: "DELETE", value: "DELETE" },
+                { value: "all", label: "All methods" },
+                { value: "GET", label: "GET" },
+                { value: "POST", label: "POST" },
+                { value: "PATCH", label: "PATCH" },
+                { value: "DELETE", label: "DELETE" },
               ]}
             />
             <FilterDropdown
@@ -202,16 +148,15 @@ export function ApiLogsTab({ apiLogs }: ApiLogsTabProps) {
               value={statusFilter}
               onChange={setStatusFilter}
               options={[
-                { label: "All statuses", value: "all" },
-                { label: "2xx Success", value: "success" },
-                { label: "4xx / 5xx Error", value: "error" },
+                { value: "all", label: "All responses" },
+                { value: "success", label: "2xx Success" },
+                { value: "error", label: "4xx / 5xx Errors" },
               ]}
             />
           </>
         }
         right={
-          <div className="flex flex-wrap items-center gap-2">
-            <AnalyticsRangePicker value={range} onChange={setRange} />
+          <div className="flex items-center gap-2">
             {hasFilters ? (
               <Button
                 type="button"
@@ -221,97 +166,93 @@ export function ApiLogsTab({ apiLogs }: ApiLogsTabProps) {
                   setSearch("");
                   setMethodFilter("all");
                   setStatusFilter("all");
-                  setRange({ preset: "last_30_days" });
                 }}
               >
                 <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
                 Reset
               </Button>
             ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loading}
+              onClick={onRefresh}
+            >
+              <RefreshCw
+                className={`mr-1.5 h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+              />
+              Refresh
+            </Button>
           </div>
         }
       />
 
-      <DataTable
-        rows={filtered}
-        columns={columns}
-        getRowId={(row) => row.id}
-        onRowClick={(row) => setActiveLogId(row.id)}
-        ariaLabel="API request logs table"
-        emptyState={
-          <EmptyState
-            icon={ServerCrash}
-            title="No API request logs match filters"
-            description="Try adjusting the method, HTTP status, or date range."
-          />
-        }
-      />
+      {filtered.length === 0 ? (
+        <EmptyState
+          icon={ServerCrash}
+          title={apiLogs.length === 0 ? "No API request logs yet" : "No matching logs"}
+          description={
+            apiLogs.length === 0
+              ? "Call any /api/v1 endpoint using an active Bearer API key to inspect request traces here."
+              : "Adjust method, status, or search filters to view recorded API gateway traffic."
+          }
+        />
+      ) : (
+        <DataTable<ApiRequestLogDTO>
+          rows={filtered}
+          columns={columns}
+          getRowId={(r) => r.id}
+          onRowClick={(r) => setActiveLogId(r.id)}
+          ariaLabel="API request logs table"
+        />
+      )}
 
       <SideDrawer
         open={Boolean(activeLog)}
         onOpenChange={(open) => {
           if (!open) setActiveLogId(null);
         }}
-        title={activeLog?.requestId ?? "API Request Trace"}
-        subtitle={
-          activeLog ? `${activeLog.method} ${activeLog.endpoint}` : undefined
-        }
-        widthClass="w-full max-w-md"
+        title={activeLog ? activeLog.requestId : "Request Log"}
+        subtitle={activeLog ? `${activeLog.method} ${activeLog.endpoint}` : undefined}
       >
         {activeLog ? (
           <div className="space-y-4 text-xs">
-            <div className="flex items-center gap-2">
-              <StatusBadge
-                label={`HTTP ${activeLog.status}`}
-                tone={
-                  activeLog.status >= 200 && activeLog.status < 300
-                    ? "success"
-                    : "danger"
-                }
-                withDot
-              />
-              <Badge variant="outline" className="font-mono text-[11px]">
-                {activeLog.durationMs} ms
-              </Badge>
-            </div>
-
-            <div className="divide-y divide-border rounded-lg border border-border bg-card">
-              <div className="flex justify-between px-3 py-2">
-                <span className="text-muted-foreground">Method</span>
-                <span className="font-mono font-medium text-foreground">
-                  {activeLog.method}
-                </span>
+            <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted/30 p-3">
+              <div>
+                <p className="text-[11px] text-muted-foreground">Status Code</p>
+                <p className="mt-0.5 font-semibold text-foreground">
+                  HTTP {activeLog.statusCode}
+                </p>
               </div>
-              <div className="flex justify-between px-3 py-2">
-                <span className="text-muted-foreground">Endpoint</span>
-                <span className="font-mono font-medium text-foreground">
-                  {activeLog.endpoint}
-                </span>
+              <div>
+                <p className="text-[11px] text-muted-foreground">Duration</p>
+                <p className="mt-0.5 font-semibold text-foreground">
+                  {activeLog.durationMs}ms
+                </p>
               </div>
-              <div className="flex justify-between px-3 py-2">
-                <span className="text-muted-foreground">Timestamp</span>
-                <span className="font-mono text-foreground">
-                  {activeLog.timestamp}
-                </span>
+              <div className="col-span-2">
+                <p className="text-[11px] text-muted-foreground">Timestamp</p>
+                <p className="mt-0.5 font-mono text-foreground">
+                  {activeLog.createdAt}
+                </p>
               </div>
             </div>
 
             {activeLog.errorDetails ? (
-              <div className="rounded-lg border border-danger/30 bg-danger/10 p-3 text-xs text-danger">
-                <p className="font-semibold">Simulated Error Details</p>
-                <p className="mt-1 font-mono text-[11px]">
+              <div className="rounded-lg border border-danger/30 bg-danger/5 p-3">
+                <p className="font-medium text-danger">Error Details</p>
+                <p className="mt-1 font-mono text-[11px] text-foreground">
                   {activeLog.errorDetails}
                 </p>
               </div>
             ) : (
-              <div className="rounded-lg border border-border bg-muted/30 p-3 font-mono text-[11px] text-muted-foreground">
-                {`{\n  "ok": true,\n  "requestId": "${activeLog.requestId}",\n  "mode": "demo_simulation"\n}`}
+              <div className="rounded-lg border border-border bg-card p-3 text-muted-foreground">
+                Request completed without gateway errors.
               </div>
             )}
           </div>
-        ) : (
-          <div />
-        )}
+        ) : null}
       </SideDrawer>
     </div>
   );

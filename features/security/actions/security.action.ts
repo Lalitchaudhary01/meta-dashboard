@@ -33,20 +33,30 @@ export async function changePasswordAction(input: unknown) {
         throw new Error("Current password is incorrect.");
       }
 
-      await prisma.user.update({
-        where: { id: ctx.userId },
-        data: {
-          passwordHash: hashPassword(parsed.newPassword),
-          passwordUpdatedAt: new Date(),
-        },
-      });
+      await prisma.$transaction([
+        prisma.user.update({
+          where: { id: ctx.userId },
+          data: {
+            passwordHash: hashPassword(parsed.newPassword),
+            passwordUpdatedAt: new Date(),
+          },
+        }),
+        prisma.userSession.updateMany({
+          where: {
+            userId: ctx.userId,
+            id: { not: ctx.sessionId },
+            revokedAt: null,
+          },
+          data: { revokedAt: new Date() },
+        }),
+      ]);
 
       await appendSecurityEvent({
         organizationId: ctx.organizationId,
         userId: ctx.userId,
         category: "Password",
         title: "Account password rotated",
-        details: "Password successfully verified and updated.",
+        details: "Password updated and all other active device sessions revoked.",
         severity: "INFO",
         ipAddress: ctx.ipAddress,
       });

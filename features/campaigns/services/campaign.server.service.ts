@@ -15,6 +15,7 @@ import {
   QUEUE_NAMES,
 } from "@/server/queue";
 import { recalculateCampaignAnalyticsAndState } from "@/server/queue/campaign-execution.service";
+import { assertCanLaunchCampaign } from "@/features/billing/services/usage-enforcement.service";
 import type { Campaign } from "@/types/crm";
 import {
   createCampaignRecord,
@@ -1046,6 +1047,11 @@ export async function startCampaignForSession(
     );
   }
 
+  const pendingOrQueuedCount = await prisma.campaignRecipient.count({
+    where: { campaignId: campaign.id, status: { in: ["PENDING", "QUEUED"] } },
+  });
+  await assertCanLaunchCampaign(ctx.organizationId, pendingOrQueuedCount);
+
   await prisma.$transaction([
     prisma.campaign.update({
       where: { id: campaign.id },
@@ -1107,6 +1113,11 @@ export async function scheduleCampaignForSession(
       `Only DRAFT or SCHEDULED campaigns can be scheduled (current status: ${campaign.status}).`
     );
   }
+
+  const pendingOrQueuedCount = await prisma.campaignRecipient.count({
+    where: { campaignId: campaign.id, status: { in: ["PENDING", "QUEUED"] } },
+  });
+  await assertCanLaunchCampaign(ctx.organizationId, pendingOrQueuedCount);
 
   await prisma.$transaction([
     prisma.campaign.update({

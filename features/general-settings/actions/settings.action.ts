@@ -4,11 +4,19 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 
 import { recordActivityLog, runAuthenticatedAction } from "@/lib/auth";
+import { isSafeLogoDataUrlOrHttps } from "@/lib/security/url-safety";
 import { prisma } from "@/lib/prisma";
 import { businessInfoSchema, workspaceProfileSchema } from "../schemas/settings.schema";
 
 const saveProfileInput = workspaceProfileSchema.extend({
-  logoDataUrl: z.string().nullable().optional(),
+  logoDataUrl: z
+    .string()
+    .nullable()
+    .optional()
+    .refine(
+      (val) => isSafeLogoDataUrlOrHttps(val),
+      "Logo must be a valid raster image data URL (PNG/JPEG/WebP/GIF under 512 KB) or a public HTTPS URL."
+    ),
 });
 
 const regionalSchema = z.object({

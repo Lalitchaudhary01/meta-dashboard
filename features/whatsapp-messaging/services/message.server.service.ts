@@ -5,6 +5,7 @@ import { recordActivityLog, type AuthSessionContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { enqueueIdempotentJob, isRedisConfigured, QUEUE_NAMES } from "@/server/queue";
 import { processOutboundMessageJob } from "@/server/queue/processors";
+import { assertCanSendOutboundMessage } from "@/features/billing/services/usage-enforcement.service";
 import {
   createQueuedOutboundMessageRecord,
   findConversationForMessaging,
@@ -126,6 +127,8 @@ export async function sendTextMessageForSession(
     );
   }
 
+  await assertCanSendOutboundMessage(ctx.organizationId, 1);
+
   const whatsappAccountId =
     conv.whatsappAccountId ??
     (await findFallbackWhatsAppAccountId(ctx.organizationId));
@@ -182,6 +185,8 @@ export async function sendTemplateMessageForSession(
       "Only Meta-approved templates can be sent via WhatsApp Cloud API."
     );
   }
+
+  await assertCanSendOutboundMessage(ctx.organizationId, 1);
 
   const whatsappAccountId =
     conv.whatsappAccountId ??

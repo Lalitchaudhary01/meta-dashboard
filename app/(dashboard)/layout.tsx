@@ -1,6 +1,7 @@
 import { Suspense, type ReactNode } from "react";
 import Link from "next/link";
 import { redirect } from "next/navigation";
+import { connection } from "next/server";
 
 import { AppShell } from "@/components/layout/app-shell";
 import { Card } from "@/components/ui/card";
@@ -20,6 +21,7 @@ async function AuthenticatedDashboardGate({
 }: {
   children: ReactNode;
 }) {
+  await connection();
   if (!isDatabaseConfigured()) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background px-4">

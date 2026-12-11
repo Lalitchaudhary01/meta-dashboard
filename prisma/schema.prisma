@@ -312,6 +312,8 @@ enum InvoiceStatus {
   PENDING
   PAID
   OVERDUE
+  CANCELLED
+  REFUNDED
 }
 
 enum UsageCategory {
@@ -319,6 +321,49 @@ enum UsageCategory {
   UTILITY
   AUTHENTICATION
   SERVICE
+}
+
+enum SubscriptionPlanTier {
+  FREE
+  STARTER
+  GROWTH
+  BUSINESS
+  ENTERPRISE
+}
+
+enum BillingInterval {
+  MONTHLY
+  ANNUAL
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+  EXPIRED
+  PAUSED
+}
+
+enum PaymentStatus {
+  PENDING
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  REFUNDED
+  CANCELLED
+}
+
+enum UsageMetricType {
+  OUTBOUND_MESSAGES
+  INBOUND_MESSAGES
+  CONTACTS
+  TEAM_MEMBERS
+  WHATSAPP_ACCOUNTS
+  CAMPAIGNS
+  WORKFLOWS
+  API_REQUESTS
+  STORAGE_BYTES
 }
 
 // ============================================================================
@@ -366,10 +411,15 @@ model Organization {
   webhooks            Webhook[]
   webhookEvents       WebhookEvent[]
   apiRequestLogs      ApiRequestLog[]
-  billingProfile      BillingProfile?
-  invoices            Invoice[]
-  usageAlerts         UsageAlert[]
-  securitySettings    SecuritySettings?
+  billingProfile       BillingProfile?
+  subscription         Subscription?
+  subscriptionHistory  SubscriptionHistory[]
+  paymentTransactions  PaymentTransaction[]
+  invoices             Invoice[]
+  usageEvents          UsageEvent[]
+  monthlyUsageCounters MonthlyUsageCounter[]
+  usageAlerts          UsageAlert[]
+  securitySettings     SecuritySettings?
 }
 
 model Workspace {
@@ -1569,28 +1619,36 @@ model ApiKey {
   hashedKey      String    @unique
   permissions    String[]  @default([])
   createdById    String?   @db.Uuid
+  rotatedFromId  String?   @db.Uuid
+  usageCount     Int       @default(0)
   lastUsedAt     DateTime?
   expiresAt      DateTime?
   revokedAt      DateTime?
   createdAt      DateTime  @default(now())
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  createdBy    User?        @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy    User?           @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  requestLogs  ApiRequestLog[]
 
   @@index([organizationId, revokedAt])
 }
 
 model Webhook {
-  id               String        @id @default(uuid()) @db.Uuid
-  organizationId   String        @db.Uuid
-  name             String
-  endpointUrl      String
-  encryptedSecret  String
-  secretMasked     String
-  subscribedEvents String[]      @default([])
-  status           WebhookStatus @default(ENABLED)
-  createdAt        DateTime      @default(now())
-  updatedAt        DateTime      @updatedAt
+  id                  String        @id @default(uuid()) @db.Uuid
+  organizationId      String        @db.Uuid
+  name                String
+  endpointUrl         String
+  encryptedSecret     String
+  secretMasked        String
+  subscribedEvents    String[]      @default([])
+  status              WebhookStatus @default(ENABLED)
+  consecutiveFailures Int           @default(0)
+  lastSuccessAt       DateTime?
+  lastFailureAt       DateTime?
+  lastStatusCode      Int?
+  autoDisabledAt      DateTime?
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
 
   organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   deliveries   WebhookDelivery[]
@@ -1616,28 +1674,33 @@ model WebhookEvent {
 }
 
 model WebhookDelivery {
-  id           String                @id @default(uuid()) @db.Uuid
-  webhookId    String                @db.Uuid
-  eventId      String                @db.Uuid
-  status       WebhookDeliveryStatus @default(PENDING)
-  responseCode Int?
-  durationMs   Int?
-  attemptCount Int                   @default(0)
-  errorMessage String?
-  nextRetryAt  DateTime?
-  deliveredAt  DateTime?
-  createdAt    DateTime              @default(now())
+  id              String                @id @default(uuid()) @db.Uuid
+  webhookId       String                @db.Uuid
+  eventId         String                @db.Uuid
+  deliveryId      String?
+  status          WebhookDeliveryStatus @default(PENDING)
+  responseCode    Int?
+  responseSnippet String?
+  durationMs      Int?
+  attemptCount    Int                   @default(0)
+  errorMessage    String?
+  isDeadLetter    Boolean               @default(false)
+  nextRetryAt     DateTime?
+  deliveredAt     DateTime?
+  createdAt       DateTime              @default(now())
 
   webhook Webhook      @relation(fields: [webhookId], references: [id], onDelete: Cascade)
   event   WebhookEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
   @@unique([webhookId, eventId])
   @@index([webhookId, createdAt])
+  @@index([status, nextRetryAt])
 }
 
 model ApiRequestLog {
   id             String   @id @default(uuid()) @db.Uuid
   organizationId String   @db.Uuid
+  apiKeyId       String?  @db.Uuid
   requestId      String
   method         String
   endpoint       String
@@ -1647,8 +1710,11 @@ model ApiRequestLog {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  apiKey       ApiKey?      @relation(fields: [apiKeyId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, createdAt])
+  @@index([apiKeyId, createdAt])
+  @@index([requestId])
 }
 
 // ============================================================================
@@ -1660,37 +1726,200 @@ model BillingProfile {
   organizationId String   @unique @db.Uuid
   billingContact String?
   businessName   String
+  legalName      String?
+  gstin          String?
   billingEmail   String
   address        String?
   city           String?
   state          String?
   country        String   @default("United States")
   postalCode     String?
+  pinCode        String?
   currency       String   @default("USD ($)")
+  taxRatePercent Decimal  @default(18.0) @db.Decimal(5, 2)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 }
 
+model SubscriptionPlan {
+  id                    String               @id @default(uuid()) @db.Uuid
+  code                  SubscriptionPlanTier @unique
+  name                  String
+  description           String
+  currency              String               @default("INR")
+  monthlyPrice          Decimal              @default(0.0) @db.Decimal(12, 2)
+  annualPrice           Decimal              @default(0.0) @db.Decimal(12, 2)
+  maxTeamMembers        Int                  @default(3)
+  maxWhatsappAccounts   Int                  @default(1)
+  monthlyMessageLimit   Int                  @default(1000)
+  maxContacts           Int                  @default(1000)
+  maxActiveCampaigns    Int                  @default(2)
+  maxActiveWorkflows    Int                  @default(2)
+  monthlyApiLimit       Int                  @default(0)
+  maxStorageMb          Int                  @default(250)
+  analyticsLevel        String               @default("basic")
+  apiAccess             Boolean              @default(false)
+  webhookAccess         Boolean              @default(false)
+  supportLevel          String               @default("Community")
+  isActive              Boolean              @default(true)
+  isCustomPricing       Boolean              @default(false)
+  sortOrder             Int                  @default(0)
+  features              Json                 @default("[]")
+  createdAt             DateTime             @default(now())
+  updatedAt             DateTime             @updatedAt
+
+  subscriptions Subscription[]
+}
+
+model Subscription {
+  id                     String             @id @default(uuid()) @db.Uuid
+  organizationId         String             @unique @db.Uuid
+  planId                 String             @db.Uuid
+  billingInterval        BillingInterval    @default(MONTHLY)
+  status                 SubscriptionStatus @default(TRIALING)
+  provider               String?
+  providerCustomerId     String?
+  providerSubscriptionId String?            @unique
+  paymentMethodSummary   String?
+  trialEndsAt            DateTime?
+  currentPeriodStart     DateTime           @default(now())
+  currentPeriodEnd       DateTime
+  cancelAtPeriodEnd      Boolean            @default(false)
+  cancelledAt            DateTime?
+  gracePeriodEndsAt      DateTime?
+  pendingPlanId          String?            @db.Uuid
+  pendingBillingInterval BillingInterval?
+  createdAt              DateTime           @default(now())
+  updatedAt              DateTime           @updatedAt
+
+  organization        Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  plan                SubscriptionPlan      @relation(fields: [planId], references: [id], onDelete: Restrict)
+  history             SubscriptionHistory[]
+  paymentTransactions PaymentTransaction[]
+  invoices            Invoice[]
+
+  @@index([status, currentPeriodEnd])
+}
+
+model SubscriptionHistory {
+  id             String              @id @default(uuid()) @db.Uuid
+  organizationId String              @db.Uuid
+  subscriptionId String              @db.Uuid
+  fromPlanCode   String?
+  toPlanCode     String?
+  fromStatus     SubscriptionStatus?
+  toStatus       SubscriptionStatus
+  reason         String?
+  actorId        String?             @db.Uuid
+  metadata       Json                @default("{}")
+  createdAt      DateTime            @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subscription Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@index([subscriptionId, createdAt])
+}
+
+model PaymentTransaction {
+  id                String                @id @default(uuid()) @db.Uuid
+  organizationId    String                @db.Uuid
+  subscriptionId    String?               @db.Uuid
+  planCode          SubscriptionPlanTier?
+  billingInterval   BillingInterval       @default(MONTHLY)
+  provider          String
+  providerOrderId   String?
+  providerPaymentId String?
+  providerSessionId String?
+  idempotencyKey    String                @unique
+  amount            Decimal               @db.Decimal(12, 2)
+  subtotal          Decimal               @default(0.0) @db.Decimal(12, 2)
+  taxAmount         Decimal               @default(0.0) @db.Decimal(12, 2)
+  currency          String                @default("INR")
+  status            PaymentStatus         @default(PENDING)
+  paymentMethod     String?
+  failureCode       String?
+  failureReason     String?
+  refundedAmount    Decimal               @default(0.0) @db.Decimal(12, 2)
+  paidAt            DateTime?
+  refundedAt        DateTime?
+  metadata          Json                  @default("{}")
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subscription Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  invoices     Invoice[]
+
+  @@index([organizationId, createdAt])
+  @@index([providerOrderId])
+  @@index([providerPaymentId])
+}
+
 model Invoice {
-  id             String        @id @default(uuid()) @db.Uuid
-  organizationId String        @db.Uuid
-  invoiceNumber  String
-  billingPeriod  String?
-  amount         Decimal       @db.Decimal(12, 2)
-  currency       String        @default("USD")
-  status         InvoiceStatus @default(DRAFT)
-  notes          String?
-  lineItems      Json          @default("[]")
-  issuedAt       DateTime      @default(now())
-  dueAt          DateTime
-  paidAt         DateTime?
-  createdAt      DateTime      @default(now())
+  id                String        @id @default(uuid()) @db.Uuid
+  organizationId    String        @db.Uuid
+  subscriptionId    String?       @db.Uuid
+  paymentId         String?       @db.Uuid
+  invoiceNumber     String
+  billingPeriod     String?
+  subtotal          Decimal       @default(0.0) @db.Decimal(12, 2)
+  taxAmount         Decimal       @default(0.0) @db.Decimal(12, 2)
+  taxRatePercent    Decimal       @default(0.0) @db.Decimal(5, 2)
+  taxLabel          String        @default("GST")
+  amount            Decimal       @db.Decimal(12, 2)
+  currency          String        @default("USD")
+  status            InvoiceStatus @default(DRAFT)
+  legalNameSnapshot String?
+  gstinSnapshot     String?
+  stateSnapshot     String?
+  pinCodeSnapshot   String?
+  transactionRef    String?
+  notes             String?
+  lineItems         Json          @default("[]")
+  issuedAt          DateTime      @default(now())
+  dueAt             DateTime
+  paidAt            DateTime?
+  createdAt         DateTime      @default(now())
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subscription Subscription?       @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  payment      PaymentTransaction? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, invoiceNumber])
+  @@index([organizationId, issuedAt])
+}
+
+model UsageEvent {
+  id             String          @id @default(uuid()) @db.Uuid
+  organizationId String          @db.Uuid
+  metric         UsageMetricType
+  quantity       Int             @default(1)
+  idempotencyKey String          @unique
+  periodKey      String
+  metadata       Json            @default("{}")
+  createdAt      DateTime        @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
-  @@unique([organizationId, invoiceNumber])
+  @@index([organizationId, periodKey, metric])
+}
+
+model MonthlyUsageCounter {
+  id             String          @id @default(uuid()) @db.Uuid
+  organizationId String          @db.Uuid
+  periodKey      String
+  metric         UsageMetricType
+  count          Int             @default(0)
+  warned80At     DateTime?
+  warned100At    DateTime?
+  updatedAt      DateTime        @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, periodKey, metric])
 }
 
 model UsageAlert {

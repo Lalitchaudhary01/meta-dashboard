@@ -10,7 +10,7 @@ import {
   runAuthenticatedAction,
 } from "@/lib/auth";
 import { isDatabaseConfigured } from "@/lib/prisma";
-import { checkRateLimit } from "@/server/middleware/rate-limit";
+import { checkRateLimitDistributed } from "@/server/middleware/rate-limit";
 import { fail, ok } from "@/types/api";
 import {
   acceptInvitationSchema,
@@ -131,7 +131,7 @@ export async function acceptInvitationAction(input: unknown) {
   }
 
   const meta = await getRequestMeta();
-  const limit = checkRateLimit(`org:accept_invite:${meta.ipAddress}`, 15, 60_000);
+  const limit = await checkRateLimitDistributed(`org:accept_invite:${meta.ipAddress}`, 15, 60_000);
   if (!limit.allowed) {
     return fail(`Too many attempts. Retry in ${limit.retryAfterSeconds}s.`);
   }

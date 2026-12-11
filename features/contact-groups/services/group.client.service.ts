@@ -84,7 +84,10 @@ export function buildGroupsCsv(
     "Last Updated",
   ].join(",");
 
-  const escapeCell = (val: string) => `"${val.replace(/"/g, '""')}"`;
+  const sanitizeFormulaCell = (val: string) =>
+    /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+  const escapeCell = (val: string) =>
+    `"${sanitizeFormulaCell(val).replace(/"/g, '""')}"`;
 
   const lines = groups.map((g) => {
     const count = resolveGroupMembers(g, contacts).length;

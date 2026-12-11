@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 
 import { runAuthenticatedAction } from "@/lib/auth";
+import { validateWhatsAppMediaAttachment } from "@/lib/security/url-safety";
 import {
   sendMediaMessageForSession,
   sendTemplateMessageForSession,
@@ -26,6 +27,19 @@ const sendMessageSchema = z.object({
       storageKey: z.string().trim().min(1),
       mediaType: z.enum(["IMAGE", "VIDEO", "AUDIO", "DOCUMENT"]),
       caption: z.string().trim().max(1024).optional(),
+    })
+    .superRefine((att, ctx) => {
+      const check = validateWhatsAppMediaAttachment({
+        fileName: att.fileName,
+        mimeType: att.mimeType,
+        mediaUrl: att.storageKey.startsWith("http") ? att.storageKey : undefined,
+      });
+      if (!check.valid) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: check.reason ?? "Invalid attachment",
+        });
+      }
     })
     .optional(),
 });

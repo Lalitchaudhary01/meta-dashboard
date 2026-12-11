@@ -64,10 +64,8 @@ import { deactivateWorkflowAction } from "@/features/automation/actions/deactiva
 import { deleteWorkflowAction } from "@/features/automation/actions/delete-workflow.action";
 import { updateWorkflowAction } from "@/features/automation/actions/update-workflow.action";
 import { createApiKeyAction, revokeApiKeyAction } from "@/features/api-webhooks/actions/api-key.action";
-import {
-  updateBillingProfileAction,
-  updateUsageAlertsAction,
-} from "@/features/billing/actions/billing.action";
+import { updateBillingProfileAction } from "@/features/billing/actions/update-billing-profile.action";
+import { updateUsageAlertsAction } from "@/features/billing/actions/update-usage-alerts.action";
 import {
   deleteWebhookAction,
   upsertWebhookAction,

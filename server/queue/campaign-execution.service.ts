@@ -5,6 +5,8 @@ import { prisma } from "@/lib/prisma";
 import { sendWhatsAppTemplateMessage } from "@/server/integrations/whatsapp";
 import { enqueueIdempotentJob, isRedisConfigured, QUEUE_NAMES } from "@/server/queue";
 import { dispatchWorkflowTriggerEvent } from "@/server/queue/workflow-execution.service";
+import { dispatchConnectFlowEvent } from "@/features/api-webhooks/services/webhook-dispatcher.service";
+import { recordOutboundMessageUsage } from "@/features/billing/services/usage-enforcement.service";
 
 /**
  * Pure monotonic status guard for campaign recipient webhook/worker transitions.
@@ -154,6 +156,32 @@ export async function recalculateCampaignAnalyticsAndState(
           triggerEventId: `cmp:${campaignId}:completed`,
           campaignId,
         }).catch(() => {});
+
+        void dispatchConnectFlowEvent({
+          organizationId: campaignMeta.organizationId,
+          eventType: "campaign.completed",
+          externalEventId: `cmp:${campaignId}:completed`,
+          data: {
+            campaignId,
+            sentCount,
+            failedCount,
+            skippedCount,
+            totalTargeted,
+          },
+        }).catch(() => {});
+      } else if (nextStatus === "FAILED" && campaignMeta) {
+        void dispatchConnectFlowEvent({
+          organizationId: campaignMeta.organizationId,
+          eventType: "campaign.failed",
+          externalEventId: `cmp:${campaignId}:failed`,
+          data: {
+            campaignId,
+            sentCount,
+            failedCount,
+            skippedCount,
+            totalTargeted,
+          },
+        }).catch(() => {});
       }
     }
   }
@@ -216,6 +244,13 @@ export async function processCampaignLaunchJob(params: {
       startedAt: new Date(),
     },
   });
+
+  void dispatchConnectFlowEvent({
+    organizationId: campaign.organizationId,
+    eventType: "campaign.started",
+    externalEventId: `cmp:${campaign.id}:started`,
+    data: { campaignId: campaign.id },
+  }).catch(() => {});
 
   await prisma.campaignRecipient.updateMany({
     where: { campaignId: campaign.id, status: "PENDING" },
@@ -452,6 +487,10 @@ export async function processCampaignRecipientJob(params: {
       },
     });
     await recalculateCampaignAnalyticsAndState(campaign.id);
+    await recordOutboundMessageUsage({
+      organizationId: campaign.organizationId,
+      idempotencyKey: `cmp:${recipient.id}`,
+    });
     return { status: "SENT", metaMessageId: delivery.metaMessageId };
   }
 

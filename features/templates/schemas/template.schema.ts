@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isSafePublicHttpsUrl } from "@/lib/security/url-safety";
 import { TEMPLATE_LIMITS } from "../constants/template.constants";
 import { extractTemplateVariables } from "../services/template.client.service";
 
@@ -40,11 +41,20 @@ export const templateButtonInputSchema = z
   })
   .superRefine((btn, ctx) => {
     if (btn.type === "URL") {
-      if (!btn.value || !/^https?:\/\/.+/i.test(btn.value)) {
+      let validPublicUrl = false;
+      try {
+        const parsed = new URL(btn.value ?? "");
+        validPublicUrl =
+          (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+          isSafePublicHttpsUrl(btn.value!.replace(/^http:/i, "https:"));
+      } catch {
+        validPublicUrl = false;
+      }
+      if (!btn.value || !validPublicUrl) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["value"],
-          message: `URL button "${btn.label}" requires a valid http(s):// URL`,
+          message: `URL button "${btn.label}" requires a valid public http(s):// URL`,
         });
       }
     }

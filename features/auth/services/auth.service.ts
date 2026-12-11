@@ -215,7 +215,12 @@ export async function requestPasswordReset(
   ).replace(/\/$/, "");
   const resetUrl = `${appUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
 
-  if (process.env.PASSWORD_RESET_WEBHOOK_URL) {
+  if (
+    process.env.PASSWORD_RESET_WEBHOOK_URL &&
+    (await import("@/lib/security/url-safety")).isSafePublicHttpsUrl(
+      process.env.PASSWORD_RESET_WEBHOOK_URL
+    )
+  ) {
     void fetch(process.env.PASSWORD_RESET_WEBHOOK_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

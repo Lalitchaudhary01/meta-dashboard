@@ -7,6 +7,9 @@ import {
 } from "@/server/queue/campaign-execution.service";
 import { processScheduledMessageJob } from "@/server/queue/scheduled-execution.service";
 import { processWorkflowRunJob } from "@/server/queue/workflow-execution.service";
+import { recordOutboundMessageUsage } from "@/features/billing/services/usage-enforcement.service";
+import { dispatchConnectFlowEvent } from "@/features/api-webhooks/services/webhook-dispatcher.service";
+import { processOutboundWebhookDeliveryJob } from "@/features/api-webhooks/services/webhook-dispatcher.service";
 import {
   getRedisConnection,
   isRedisConfigured,
@@ -247,6 +250,22 @@ export async function processOutboundMessageJob(params: {
         },
       }),
     ]);
+    await recordOutboundMessageUsage({
+      organizationId: msg.organizationId,
+      idempotencyKey: `msg:${msg.id}`,
+    });
+    void dispatchConnectFlowEvent({
+      organizationId: msg.organizationId,
+      eventType: "message.sent",
+      externalEventId: `msg:${msg.id}:sent`,
+      data: {
+        messageId: msg.id,
+        conversationId: msg.conversationId,
+        contactId: msg.contactId,
+        metaMessageId: delivery.metaMessageId,
+        sentAt: sentAt.toISOString(),
+      },
+    }).catch(() => {});
     return { status: "SENT", metaMessageId: delivery.metaMessageId };
   }
 
@@ -285,6 +304,20 @@ export async function processOutboundMessageJob(params: {
       },
     }),
   ]);
+
+  void dispatchConnectFlowEvent({
+    organizationId: msg.organizationId,
+    eventType: "message.failed",
+    externalEventId: `msg:${msg.id}:failed:${failedAt.getTime()}`,
+    data: {
+      messageId: msg.id,
+      conversationId: msg.conversationId,
+      contactId: msg.contactId,
+      errorCode: delivery.errorCode ?? "PROVIDER_ERROR",
+      errorMessage,
+      failedAt: failedAt.toISOString(),
+    },
+  }).catch(() => {});
 
   if (!delivery.retryable && params.throwOnRetryable) {
     throw new UnrecoverableError(errorMessage);
@@ -420,6 +453,21 @@ export function startBackgroundWorkers(): Worker[] {
     { connection, limiter: { max: 25, duration: 1000 } }
   );
 
+  const outboundWebhookWorker = new Worker<{
+    deliveryRecordId: string;
+  }>(
+    QUEUE_NAMES.OUTBOUND_WEBHOOKS,
+    async (job) => {
+      const maxAttempts = job.opts.attempts ?? 5;
+      await processOutboundWebhookDeliveryJob({
+        deliveryRecordId: job.data.deliveryRecordId,
+        isFinalAttempt: job.attemptsMade + 1 >= maxAttempts,
+        throwOnRetryable: true,
+      });
+    },
+    { connection, limiter: { max: 40, duration: 1000 } }
+  );
+
   return [
     outboundWorker,
     scheduledWorker,
@@ -429,5 +477,6 @@ export function startBackgroundWorkers(): Worker[] {
     campaignMessagesWorker,
     workflowWorker,
     workflowStepWorker,
+    outboundWebhookWorker,
   ];
 }

@@ -77,7 +77,9 @@ All Server Actions return `{ success: boolean, data?: T, error?: string, fieldEr
 
 ## 4. API Routes & Background Worker
 
-- `GET /api/health`: Reports PostgreSQL, Redis, and Meta Cloud API configuration readiness.
+For the full production deployment topology (`vercel.json`, `Dockerfile.worker`), managed PostgreSQL pooling, PITR backup/recovery, and verification checklists, see [DEPLOYMENT_RUNBOOK.md](./DEPLOYMENT_RUNBOOK.md).
+
+- `GET /api/health`: Reports PostgreSQL, Redis, WhatsApp Cloud API, and Payment readiness (with Bearer `HEALTH_CHECK_TOKEN` diagnostics for queues and failure metrics).
 - `GET /api/overview`: Authenticated organization-scoped dashboard metrics endpoint.
 - `GET /api/webhooks/whatsapp`: Handles Meta webhook subscription challenge (`META_WEBHOOK_VERIFY_TOKEN`).
 - `POST /api/webhooks/whatsapp`: Verifies `X-Hub-Signature-256`, deduplicates events via `WebhookEvent` composite unique index, and enqueues BullMQ status/inbound jobs.

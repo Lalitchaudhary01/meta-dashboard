@@ -4,6 +4,7 @@ import { isServiceWindowActive } from "@/features/inbox/services/service-window.
 import { recordActivityLog, type AuthSessionContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { dispatchWorkflowTriggerEvent } from "@/server/queue/workflow-execution.service";
+import { dispatchConnectFlowEvent } from "@/features/api-webhooks/services/webhook-dispatcher.service";
 import type { InboxMessage } from "@/types/crm";
 import {
   assignConversationRecord,
@@ -211,6 +212,17 @@ export async function assignConversationForSession(
     conversationId: updated.id,
   }).catch(() => {});
 
+  void dispatchConnectFlowEvent({
+    organizationId: ctx.organizationId,
+    eventType: "conversation.updated",
+    externalEventId: `conv:${updated.id}:assign:${Date.now()}`,
+    data: {
+      conversationId: updated.id,
+      assignedToId: updated.assignedToId,
+      assignedToName: updated.assignedTo?.name ?? null,
+    },
+  }).catch(() => {});
+
   return {
     conversationId: updated.id,
     assignedToId: updated.assignedToId,
@@ -252,6 +264,17 @@ export async function updateConversationStatusForSession(
       triggerEventId: `conv:${updated.id}:status:${updated.status}:${Date.now()}`,
       conversationId: updated.id,
       conversationStatus: updated.status,
+    }).catch(() => {});
+
+    void dispatchConnectFlowEvent({
+      organizationId: ctx.organizationId,
+      eventType: "conversation.updated",
+      externalEventId: `conv:${updated.id}:status:${updated.status}:${Date.now()}`,
+      data: {
+        conversationId: updated.id,
+        status: updated.status,
+        priority: updated.priority,
+      },
     }).catch(() => {});
   }
 

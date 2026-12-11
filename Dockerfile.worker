@@ -1,0 +1,25 @@
+FROM node:20-alpine AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+COPY prisma ./prisma
+RUN npm ci --omit=dev --omit=optional \
+  && npm install --no-save tsx@4.23.15 \
+  && npx prisma@6.19.3 generate
+
+FROM node:20-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+
+RUN addgroup -g 1001 -S connectflow && adduser -S connectflow -u 1001
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json prisma ./
+COPY lib ./lib
+COPY config ./config
+COPY server ./server
+COPY features ./features
+COPY types ./types
+COPY scripts ./scripts
+COPY tsconfig.json ./
+
+USER connectflow
+CMD ["npx", "--no-install", "tsx", "scripts/worker.ts"]

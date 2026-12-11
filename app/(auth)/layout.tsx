@@ -1,9 +1,11 @@
 import { Suspense, type ReactNode } from "react";
 import { redirect } from "next/navigation";
+import { connection } from "next/server";
 
 import { getSessionContext } from "@/lib/auth";
 
 async function GuestOnlyGate({ children }: { children: ReactNode }) {
+  await connection();
   const ctx = await getSessionContext();
   if (ctx) {
     redirect("/dashboard");

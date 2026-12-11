@@ -10,7 +10,7 @@ import {
   mapZodFieldErrors,
 } from "@/lib/auth";
 import { isDatabaseConfigured } from "@/lib/prisma";
-import { checkRateLimit } from "@/server/middleware/rate-limit";
+import { checkRateLimitDistributed } from "@/server/middleware/rate-limit";
 import { fail, ok, type ActionResult } from "@/types/api";
 import {
   forgotPasswordSchema,
@@ -53,12 +53,12 @@ export async function loginAction(
     );
   }
 
-  const ipRate = checkRateLimit(`auth:login:ip:${meta.ipAddress}`, 15, 60_000);
+  const ipRate = await checkRateLimitDistributed(`auth:login:ip:${meta.ipAddress}`, 15, 60_000);
   if (!ipRate.allowed) {
     return fail(`Too many sign-in attempts. Retry in ${ipRate.retryAfterSeconds}s.`);
   }
 
-  const emailRate = checkRateLimit(
+  const emailRate = await checkRateLimitDistributed(
     `auth:login:email:${parsed.data.email.toLowerCase()}`,
     10,
     60_000
@@ -91,7 +91,7 @@ export async function registerOrganizationAction(
   }
 
   const meta = await getRequestMeta();
-  const rate = checkRateLimit(`auth:register:${meta.ipAddress}`, 8, 60_000);
+  const rate = await checkRateLimitDistributed(`auth:register:${meta.ipAddress}`, 8, 60_000);
   if (!rate.allowed) {
     return fail(`Too many registration attempts. Retry in ${rate.retryAfterSeconds}s.`);
   }
@@ -136,14 +136,14 @@ export async function forgotPasswordAction(
     );
   }
 
-  const ipRate = checkRateLimit(`auth:forgot:ip:${meta.ipAddress}`, 8, 60_000);
+  const ipRate = await checkRateLimitDistributed(`auth:forgot:ip:${meta.ipAddress}`, 8, 60_000);
   if (!ipRate.allowed) {
     return fail(
       `Too many password reset requests. Retry in ${ipRate.retryAfterSeconds}s.`
     );
   }
 
-  const emailRate = checkRateLimit(
+  const emailRate = await checkRateLimitDistributed(
     `auth:forgot:email:${parsed.data.email.toLowerCase()}`,
     5,
     300_000
@@ -173,7 +173,7 @@ export async function resetPasswordAction(
   }
 
   const meta = await getRequestMeta();
-  const rate = checkRateLimit(`auth:reset:ip:${meta.ipAddress}`, 10, 60_000);
+  const rate = await checkRateLimitDistributed(`auth:reset:ip:${meta.ipAddress}`, 10, 60_000);
   if (!rate.allowed) {
     return fail(`Too many reset attempts. Retry in ${rate.retryAfterSeconds}s.`);
   }

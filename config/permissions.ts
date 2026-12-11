@@ -304,15 +304,25 @@ export const PERMISSION_CATEGORIES: readonly PermissionCategoryGroup[] = [
         sensitive: true,
       },
       {
+        id: "integrations.api.view",
+        label: "View API Credentials & Logs",
+        description: "Inspect API keys, usage counts, and REST gateway request logs.",
+      },
+      {
         id: "integrations.api.manage",
         label: "Manage API Credentials",
-        description: "Create, regenerate, and revoke developer API keys.",
+        description: "Create, rotate, and revoke developer API keys.",
         sensitive: true,
+      },
+      {
+        id: "integrations.webhooks.view",
+        label: "View Webhooks & Deliveries",
+        description: "Inspect webhook endpoints and delivery attempt logs.",
       },
       {
         id: "integrations.webhooks.manage",
         label: "Manage Webhooks",
-        description: "Configure webhook endpoints and event subscriptions.",
+        description: "Configure webhook endpoints, subscriptions, secrets, and replay deliveries.",
         sensitive: true,
       },
     ],

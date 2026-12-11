@@ -4,7 +4,9 @@ import { recordActivityLog, type AuthSessionContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { normalizePhoneE164 } from "@/server/integrations/meta-whatsapp.service";
 import { dispatchWorkflowTriggerEvent } from "@/server/queue/workflow-execution.service";
+import { dispatchConnectFlowEvent } from "@/features/api-webhooks/services/webhook-dispatcher.service";
 import { enqueueIdempotentJob, QUEUE_NAMES } from "@/server/queue";
+import { assertCanCreateContacts } from "@/features/billing/services/usage-enforcement.service";
 import {
   findContactByIdInOrg,
   findContactByPhoneInOrg,
@@ -85,6 +87,8 @@ export async function createContactRecord(input: CreateContactInput) {
       `A contact with phone number ${normalizedPhone} already exists in this workspace.`
     );
   }
+
+  await assertCanCreateContacts(input.organizationId, 1);
 
   const parts = input.name.trim().split(/\s+/);
   const firstName = parts[0] ?? input.name.trim();
@@ -221,6 +225,19 @@ export async function createContactForSession(
     contactId: created.id,
   }).catch(() => {});
 
+  void dispatchConnectFlowEvent({
+    organizationId: ctx.organizationId,
+    eventType: "contact.created",
+    externalEventId: `contact:${created.id}:created`,
+    data: {
+      contactId: created.id,
+      fullName: created.fullName,
+      phone: created.normalizedPhoneNumber,
+      email: created.email,
+      tags,
+    },
+  }).catch(() => {});
+
   if (tags.length > 0) {
     void dispatchWorkflowTriggerEvent({
       organizationId: ctx.organizationId,
@@ -321,6 +338,17 @@ export async function updateContactForSession(
     contactId: existing.id,
   }).catch(() => {});
 
+  void dispatchConnectFlowEvent({
+    organizationId: ctx.organizationId,
+    eventType: "contact.updated",
+    externalEventId: `contact:${existing.id}:updated:${Date.now()}`,
+    data: {
+      contactId: existing.id,
+      fullName: nextName ?? existing.fullName,
+      tags: resolvedTags ?? [],
+    },
+  }).catch(() => {});
+
   if (resolvedTags && resolvedTags.length > 0) {
     void dispatchWorkflowTriggerEvent({
       organizationId: ctx.organizationId,
@@ -351,6 +379,13 @@ export async function deleteSingleContactForSession(
     description: `Deleted contact ${contactId}`,
   });
 
+  void dispatchConnectFlowEvent({
+    organizationId: ctx.organizationId,
+    eventType: "contact.deleted",
+    externalEventId: `contact:${contactId}:deleted:${Date.now()}`,
+    data: { contactId },
+  }).catch(() => {});
+
   return { count };
 }
 
@@ -366,6 +401,15 @@ export async function bulkDeleteContactsForSession(
     entityType: "Contact",
     description: `Bulk deleted ${count} contact(s)`,
   });
+
+  for (const contactId of contactIds) {
+    void dispatchConnectFlowEvent({
+      organizationId: ctx.organizationId,
+      eventType: "contact.deleted",
+      externalEventId: `contact:${contactId}:deleted:${Date.now()}`,
+      data: { contactId },
+    }).catch(() => {});
+  }
 
   return { count };
 }

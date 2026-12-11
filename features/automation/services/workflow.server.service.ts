@@ -36,6 +36,7 @@ import type {
   WorkflowStatusCode,
 } from "../types/automation.types";
 import { validateWorkflowNodesForActivation } from "./workflow.helpers";
+import { assertCanActivateWorkflow } from "@/features/billing/services/usage-enforcement.service";
 
 function formatShortDate(d: Date): string {
   return new Intl.DateTimeFormat("en-US", {
@@ -409,6 +410,8 @@ export async function activateWorkflowForSession(
     throw new Error("Workflow not found in active workspace.");
   }
 
+  await assertCanActivateWorkflow(ctx.organizationId);
+
   const readiness = await getWorkflowReadiness(ctx.organizationId);
   if (!readiness.canActivateLive) {
     throw new Error(
@@ -479,6 +482,8 @@ export async function deactivateWorkflowForSession(
     throw new Error("Workflow not found in active workspace.");
   }
 
+  await assertCanActivateWorkflow(ctx.organizationId);
+
   await prisma.$transaction([
     prisma.workflow.update({
       where: { id: wf.id },
@@ -521,6 +526,8 @@ export async function testWorkflowDryRunForSession(
   if (!wf) {
     throw new Error("Workflow not found in active workspace.");
   }
+
+  await assertCanActivateWorkflow(ctx.organizationId);
 
   let snapshot: ConditionEvaluationSnapshot = {
     contactTags: ["VIP"],

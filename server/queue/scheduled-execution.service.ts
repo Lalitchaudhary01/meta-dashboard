@@ -3,6 +3,7 @@ import type { ScheduledMessageStatus } from "@prisma/client";
 
 import { resolveRecipientTemplateParameters } from "@/features/campaigns/services/campaign.helpers";
 import { isServiceWindowActive } from "@/features/inbox/services/service-window.helpers";
+import { recordOutboundMessageUsage } from "@/features/billing/services/usage-enforcement.service";
 import { prisma } from "@/lib/prisma";
 import {
   sendWhatsAppTemplateMessage,
@@ -254,6 +255,10 @@ export async function processScheduledMessageJob(params: {
         errorCode: null,
         errorMessage: null,
       },
+    });
+    await recordOutboundMessageUsage({
+      organizationId: scheduled.organizationId,
+      idempotencyKey: `sch:${scheduled.id}`,
     });
     return {
       claimed: true,

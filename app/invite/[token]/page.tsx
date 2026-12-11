@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import { connection } from "next/server";
 
 import { getSessionContext } from "@/lib/auth";
 import { InviteLandingView } from "@/features/organizations";
@@ -9,6 +10,7 @@ interface InvitePageProps {
 }
 
 async function InviteLoader({ params }: InvitePageProps) {
+  await connection();
   const { token } = await params;
   const decodedToken = decodeURIComponent(token);
   const [preview, session] = await Promise.all([

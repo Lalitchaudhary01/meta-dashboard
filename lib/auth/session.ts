@@ -12,7 +12,9 @@ import {
   verifySignedSessionCookie,
 } from "@/lib/auth/session-cookie";
 import { hasPermission } from "@/lib/permissions";
-import { checkRateLimit } from "@/server/middleware/rate-limit";
+import {
+  checkRateLimitDistributed,
+} from "@/server/middleware/rate-limit";
 import { fail, type ActionResult } from "@/types/api";
 
 export {
@@ -103,36 +105,84 @@ export async function getRequestMeta(): Promise<{
   return { ipAddress, userAgent };
 }
 
+export interface OriginValidationOptions {
+  refererHeader?: string | null;
+  secFetchSite?: string | null;
+}
+
+function normalizeHostValue(hostHeader: string | null): string | null {
+  if (!hostHeader) return null;
+  const first = hostHeader.split(",")[0]?.trim().toLowerCase();
+  return first || null;
+}
+
+function isHostMatchingAllowed(
+  candidateHost: string,
+  expectedHost: string | null,
+  appUrl?: string
+): boolean {
+  if (expectedHost && candidateHost === expectedHost) {
+    return true;
+  }
+  if (appUrl) {
+    try {
+      const configuredHost = new URL(appUrl).host.toLowerCase();
+      if (candidateHost === configuredHost) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function isSameOriginHost(
   originHeader: string | null,
   hostHeader: string | null,
-  appUrl?: string
+  appUrl?: string,
+  options?: OriginValidationOptions
 ): boolean {
-  if (!originHeader) {
-    return true;
-  }
-  try {
-    const originHost = new URL(originHeader).host.toLowerCase();
-    if (hostHeader && originHost === hostHeader.toLowerCase()) {
-      return true;
-    }
-    if (appUrl) {
-      const configuredHost = new URL(appUrl).host.toLowerCase();
-      if (originHost === configuredHost) {
-        return true;
-      }
-    }
-    return false;
-  } catch {
+  if (options?.secFetchSite?.trim().toLowerCase() === "cross-site") {
     return false;
   }
+
+  const normalizedHost = normalizeHostValue(hostHeader);
+
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      return isHostMatchingAllowed(originHost, normalizedHost, appUrl);
+    } catch {
+      return false;
+    }
+  }
+
+  // If Origin is omitted, verify Referer when present; reject cross-origin referers.
+  if (options?.refererHeader) {
+    try {
+      const refererHost = new URL(options.refererHeader).host.toLowerCase();
+      return isHostMatchingAllowed(refererHost, normalizedHost, appUrl);
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 export async function assertSameOriginForMutation(): Promise<void> {
   const h = await headers();
   const origin = h.get("origin");
-  const host = h.get("x-forwarded-host") ?? h.get("host");
-  if (!isSameOriginHost(origin, host, process.env.NEXT_PUBLIC_APP_URL)) {
+  const trustProxy = process.env.TRUST_PROXY === "true";
+  const host =
+    (trustProxy ? h.get("x-forwarded-host") : null) ?? h.get("host");
+  if (
+    !isSameOriginHost(origin, host, process.env.NEXT_PUBLIC_APP_URL, {
+      refererHeader: h.get("referer"),
+      secFetchSite: h.get("sec-fetch-site"),
+    })
+  ) {
     throw new AuthorizationError(
       "FORBIDDEN",
       "Cross-origin mutation request rejected."
@@ -389,7 +439,7 @@ export async function runAuthenticatedAction<
     const ctx = await requireAuth(params.permission);
 
     if (params.rateLimitKey) {
-      const limit = checkRateLimit(
+      const limit = await checkRateLimitDistributed(
         `${params.rateLimitKey}:${ctx.organizationId}:${ctx.userId}`,
         params.maxRequestsPerMinute ?? 60,
         60_000
@@ -415,10 +465,30 @@ export async function runAuthenticatedAction<
     if (err instanceof AuthorizationError) {
       return fail(err.message);
     }
-    const message =
-      err instanceof Error
-        ? err.message
-        : "An unexpected server error occurred.";
-    return fail(message);
+    return fail(sanitizeActionErrorMessage(err));
   }
+}
+
+function sanitizeActionErrorMessage(err: unknown): string {
+  if (!(err instanceof Error)) {
+    return "An unexpected server error occurred.";
+  }
+
+  const name = err.name || "";
+  const msg = err.message || "";
+
+  // Never leak Prisma internals, connection strings, SQL details, or JS stack traces to clients.
+  if (
+    name.startsWith("PrismaClient") ||
+    msg.includes("Invalid `prisma.") ||
+    msg.includes("postgres://") ||
+    msg.includes("postgresql://") ||
+    msg.includes("ECONNREFUSED") ||
+    msg.includes("\n    at ")
+  ) {
+    console.error("[ConnectFlow Action Error]", { name, message: msg.slice(0, 300) });
+    return "A server processing error occurred. Please try again.";
+  }
+
+  return msg || "An unexpected server error occurred.";
 }
