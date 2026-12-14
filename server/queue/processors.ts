@@ -35,10 +35,19 @@ export interface MetaWebhookStatusPayload {
 
 export interface MetaWebhookInboundPayload {
   organizationId: string;
-  whatsappAccountId: string;
+  whatsappAccountId?: string;
   eventId?: string;
   contactName?: string;
   message: MetaWebhookInboundMessage;
+}
+
+function isPrismaUniqueConstraintError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "P2002"
+  );
 }
 
 /**
@@ -66,18 +75,37 @@ export async function recordAndCheckDuplicateWebhookEvent(params: {
     return { duplicate: true, eventId: existing.id };
   }
 
-  const created = await prisma.webhookEvent.create({
-    data: {
-      organizationId: params.organizationId,
-      source: params.source,
-      externalEventId: params.externalEventId,
-      eventType: params.eventType,
-      payload: params.payload as object,
-    },
-    select: { id: true },
-  });
+  try {
+    const created = await prisma.webhookEvent.create({
+      data: {
+        organizationId: params.organizationId,
+        source: params.source,
+        externalEventId: params.externalEventId,
+        eventType: params.eventType,
+        payload: params.payload as object,
+      },
+      select: { id: true },
+    });
 
-  return { duplicate: false, eventId: created.id };
+    return { duplicate: false, eventId: created.id };
+  } catch (error) {
+    if (isPrismaUniqueConstraintError(error)) {
+      const concurrent = await prisma.webhookEvent.findUnique({
+        where: {
+          organizationId_source_externalEventId: {
+            organizationId: params.organizationId,
+            source: params.source,
+            externalEventId: params.externalEventId,
+          },
+        },
+        select: { id: true },
+      });
+      if (concurrent) {
+        return { duplicate: true, eventId: concurrent.id };
+      }
+    }
+    throw error;
+  }
 }
 
 /**

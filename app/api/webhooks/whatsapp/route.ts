@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { logStructured } from "@/lib/observability/logger";
-import { isDatabaseConfigured } from "@/lib/prisma";
+import { isDatabaseConfigured, prisma } from "@/lib/prisma";
 import {
   enqueueIdempotentJob,
   isRedisConfigured,
@@ -19,6 +19,50 @@ import {
   type MetaWebhookPayload,
 } from "@/server/integrations/whatsapp";
 
+const SUPPORTED_STATUS_EVENTS = new Set(["sent", "delivered", "read", "failed"]);
+
+async function resolveTargetFromWebhook(params: {
+  wabaId?: string;
+  phoneNumberId?: string;
+}): Promise<{ organizationId: string; whatsappAccountId?: string } | null> {
+  if (params.wabaId || params.phoneNumberId) {
+    const account = await resolveWhatsAppAccountFromWebhook({
+      wabaId: params.wabaId ?? "",
+      phoneNumberId: params.phoneNumberId,
+    });
+    if (account) {
+      return {
+        organizationId: account.organizationId,
+        whatsappAccountId: account.id,
+      };
+    }
+  }
+
+  const envWabaId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim();
+  const envPhoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
+  const matchesEnvWaba = Boolean(envWabaId && params.wabaId === envWabaId);
+  const matchesEnvPhone = Boolean(
+    envPhoneNumberId && params.phoneNumberId === envPhoneNumberId
+  );
+
+  if (!matchesEnvWaba && !matchesEnvPhone) {
+    return null;
+  }
+
+  const org =
+    (await prisma.organization.findFirst({
+      where: { slug: "connectflow-dev", status: "ACTIVE" },
+      select: { id: true },
+    })) ??
+    (await prisma.organization.findFirst({
+      where: { status: "ACTIVE" },
+      orderBy: { createdAt: "asc" },
+      select: { id: true },
+    }));
+
+  return org ? { organizationId: org.id } : null;
+}
+
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const challenge = verifyMetaWebhookChallenge({
@@ -31,7 +75,10 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Verification failed" }, { status: 403 });
   }
 
-  return new NextResponse(challenge, { status: 200 });
+  return new NextResponse(challenge, {
+    status: 200,
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
 }
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024; // 1 MB cap
@@ -66,8 +113,8 @@ export async function POST(request: NextRequest) {
   }
 
   // Read exact raw body bytes BEFORE JSON parsing for HMAC-SHA256 verification
-  const rawBody = await request.text();
-  if (Buffer.byteLength(rawBody, "utf8") > MAX_WEBHOOK_BODY_BYTES) {
+  const rawBytes = Buffer.from(await request.arrayBuffer());
+  if (rawBytes.byteLength > MAX_WEBHOOK_BODY_BYTES) {
     return NextResponse.json(
       { error: "Webhook payload too large" },
       { status: 413 }
@@ -75,7 +122,7 @@ export async function POST(request: NextRequest) {
   }
   const signature = request.headers.get("x-hub-signature-256");
 
-  if (!verifyMetaWebhookSignature(rawBody, signature, appSecret)) {
+  if (!verifyMetaWebhookSignature(rawBytes, signature, appSecret)) {
     logStructured("warn", "whatsapp.webhook_invalid_signature", { ip });
     return NextResponse.json(
       { error: "Invalid X-Hub-Signature-256 header" },
@@ -92,11 +139,18 @@ export async function POST(request: NextRequest) {
 
   let payload: MetaWebhookPayload;
   try {
-    payload = JSON.parse(rawBody) as MetaWebhookPayload;
+    payload = JSON.parse(rawBytes.toString("utf8")) as MetaWebhookPayload;
   } catch {
     return NextResponse.json(
       { error: "Malformed JSON webhook payload" },
       { status: 400 }
+    );
+  }
+
+  if (payload.object && payload.object !== "whatsapp_business_account") {
+    return NextResponse.json(
+      { received: true, acceptedEvents: 0, queued: false },
+      { status: 200 }
     );
   }
 
@@ -109,11 +163,17 @@ export async function POST(request: NextRequest) {
       const val = change.value;
       if (!val) continue;
 
-      const waAccount = await resolveWhatsAppAccountFromWebhook({
+      const target = await resolveTargetFromWebhook({
         wabaId: entry.id,
         phoneNumberId: val.metadata?.phone_number_id,
       });
-      if (!waAccount) continue;
+      if (!target) {
+        logStructured("warn", "whatsapp.webhook_unmatched_account", {
+          wabaId: entry.id,
+          phoneNumberId: val.metadata?.phone_number_id ?? null,
+        });
+        continue;
+      }
 
       const contactNamesByWaId = new Map<string, string>();
       for (const c of val.contacts ?? []) {
@@ -123,12 +183,16 @@ export async function POST(request: NextRequest) {
       }
 
       for (const st of val.statuses ?? []) {
-        const externalId = `status:${st.id}:${st.status}`;
+        if (!st?.id || !st?.status) continue;
+        const normalizedStatus = st.status.trim().toLowerCase();
+        if (!SUPPORTED_STATUS_EVENTS.has(normalizedStatus)) continue;
+
+        const externalId = `status:${st.id}:${normalizedStatus}`;
         const dedup = await recordAndCheckDuplicateWebhookEvent({
-          organizationId: waAccount.organizationId,
+          organizationId: target.organizationId,
           source: "meta_whatsapp",
           externalEventId: externalId,
-          eventType: `message.${st.status}`,
+          eventType: `message.${normalizedStatus}`,
           payload: st as unknown as Record<string, unknown>,
         });
 
@@ -140,26 +204,27 @@ export async function POST(request: NextRequest) {
             QUEUE_NAMES.MESSAGE_STATUS,
             "status-update",
             {
-              organizationId: waAccount.organizationId,
+              organizationId: target.organizationId,
               eventId: dedup.eventId,
               externalEventId: externalId,
-              statusEvent: st,
+              statusEvent: { ...st, status: normalizedStatus },
             },
             externalId
           );
         } else {
           await applyMetaStatusWebhookUpdate({
-            organizationId: waAccount.organizationId,
+            organizationId: target.organizationId,
             eventId: dedup.eventId,
-            statusEvent: st,
+            statusEvent: { ...st, status: normalizedStatus },
           });
         }
       }
 
       for (const msg of val.messages ?? []) {
+        if (!msg?.id || !msg?.from) continue;
         const externalId = `inbound:${msg.id}`;
         const dedup = await recordAndCheckDuplicateWebhookEvent({
-          organizationId: waAccount.organizationId,
+          organizationId: target.organizationId,
           source: "meta_whatsapp",
           externalEventId: externalId,
           eventType: "message.received",
@@ -176,8 +241,8 @@ export async function POST(request: NextRequest) {
             QUEUE_NAMES.WEBHOOKS,
             "inbound-message",
             {
-              organizationId: waAccount.organizationId,
-              whatsappAccountId: waAccount.id,
+              organizationId: target.organizationId,
+              whatsappAccountId: target.whatsappAccountId,
               eventId: dedup.eventId,
               contactName,
               message: msg,
@@ -186,8 +251,8 @@ export async function POST(request: NextRequest) {
           );
         } else {
           await processInboundWebhookMessage({
-            organizationId: waAccount.organizationId,
-            whatsappAccountId: waAccount.id,
+            organizationId: target.organizationId,
+            whatsappAccountId: target.whatsappAccountId,
             eventId: dedup.eventId,
             contactName,
             message: msg,

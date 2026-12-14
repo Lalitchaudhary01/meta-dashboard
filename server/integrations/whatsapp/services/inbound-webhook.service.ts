@@ -107,9 +107,56 @@ export async function resolveWhatsAppAccountFromWebhook(params: {
   });
 }
 
+/**
+ * Resolves the owning organization (and optional WhatsAppAccount) for an incoming
+ * webhook entry, falling back to the active workspace organization when the event
+ * matches the environment-configured WABA or Phone Number ID before UI onboarding.
+ */
+export async function resolveWebhookTargetAccount(params: {
+  wabaId?: string;
+  phoneNumberId?: string;
+}): Promise<{ organizationId: string; whatsappAccountId?: string } | null> {
+  if (params.wabaId || params.phoneNumberId) {
+    const account = await resolveWhatsAppAccountFromWebhook({
+      wabaId: params.wabaId ?? "",
+      phoneNumberId: params.phoneNumberId,
+    });
+    if (account) {
+      return {
+        organizationId: account.organizationId,
+        whatsappAccountId: account.id,
+      };
+    }
+  }
+
+  const envWabaId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim();
+  const envPhoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
+  const matchesEnvWaba = Boolean(envWabaId && params.wabaId === envWabaId);
+  const matchesEnvPhone = Boolean(
+    envPhoneNumberId && params.phoneNumberId === envPhoneNumberId
+  );
+
+  if (!matchesEnvWaba && !matchesEnvPhone) {
+    return null;
+  }
+
+  const org =
+    (await prisma.organization.findFirst({
+      where: { slug: "connectflow-dev", status: "ACTIVE" },
+      select: { id: true },
+    })) ??
+    (await prisma.organization.findFirst({
+      where: { status: "ACTIVE" },
+      orderBy: { createdAt: "asc" },
+      select: { id: true },
+    }));
+
+  return org ? { organizationId: org.id } : null;
+}
+
 export async function processInboundWebhookMessage(params: {
   organizationId: string;
-  whatsappAccountId: string;
+  whatsappAccountId?: string;
   eventId?: string;
   contactName?: string;
   message: MetaWebhookInboundMessage;
@@ -353,12 +400,15 @@ export async function applyMetaStatusWebhookUpdate(params: {
   }
 
   const eventTime = parseProviderUnixTimestamp(params.statusEvent.timestamp);
-  const errCode = params.statusEvent.errors?.[0]?.code
-    ? String(params.statusEvent.errors[0].code)
-    : undefined;
+  const firstError = params.statusEvent.errors?.[0];
+  const errCode =
+    firstError?.code !== undefined ? String(firstError.code) : undefined;
+  const errTitleOrMsg = firstError?.title ?? firstError?.message;
+  const errDetails = firstError?.error_data?.details;
   const errMessage =
-    params.statusEvent.errors?.[0]?.title ??
-    params.statusEvent.errors?.[0]?.message;
+    errTitleOrMsg && errDetails && errDetails !== errTitleOrMsg
+      ? `${errTitleOrMsg}: ${errDetails}`
+      : errDetails ?? errTitleOrMsg;
 
   const [message, campaignRecipient, scheduledMessage, scheduledRecipient] =
     await Promise.all([

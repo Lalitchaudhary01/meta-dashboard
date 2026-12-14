@@ -62,7 +62,12 @@ export interface MetaWebhookStatusEvent {
   status: "sent" | "delivered" | "read" | "failed" | string;
   timestamp?: string;
   recipient_id?: string;
-  errors?: Array<{ code?: number; title?: string; message?: string }>;
+  errors?: Array<{
+    code?: number;
+    title?: string;
+    message?: string;
+    error_data?: { details?: string };
+  }>;
 }
 
 export interface MetaWebhookInboundMessage {
