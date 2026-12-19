@@ -6,6 +6,7 @@ import {
   Building2,
   Edit3,
   FolderPlus,
+  Loader2,
   Mail,
   MapPin,
   Megaphone,
@@ -26,6 +27,7 @@ import { Select } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
 import { crmActions } from "@/lib/crm-store";
+import { useToast } from "@/providers/toast-provider";
 import { formatFullPhone, OPT_IN_LABEL } from "../services/contact.client.service";
 import type { Campaign, Contact, ContactGroup, Conversation } from "@/types/crm";
 
@@ -59,9 +61,11 @@ export function ContactDetailsDrawer({
   onAddNote,
 }: ContactDetailsDrawerProps) {
   const router = useRouter();
+  const { toast } = useToast();
   const [tagDraft, setTagDraft] = useState("");
   const [noteDraft, setNoteDraft] = useState("");
   const [selectedGroupId, setSelectedGroupId] = useState("");
+  const [openingWhatsApp, setOpeningWhatsApp] = useState(false);
 
   if (!contact) return null;
 
@@ -83,11 +87,27 @@ export function ContactDetailsDrawer({
         ? "warning"
         : "danger";
 
-  function handleOpenWhatsApp() {
-    if (!contact) return;
-    const convId = crmActions.openOrCreateConversationForContact(contact.id);
-    onOpenChange(false);
-    router.push(`/dashboard/inbox?conversationId=${convId}`);
+  async function handleOpenWhatsApp() {
+    if (!contact || openingWhatsApp) return;
+    setOpeningWhatsApp(true);
+    try {
+      const convId =
+        await crmActions.openOrCreateServerConversationForContact(contact.id);
+      onOpenChange(false);
+      router.push(`/dashboard/inbox?conversationId=${convId}`);
+      router.refresh();
+    } catch (err) {
+      toast({
+        tone: "danger",
+        title: "Could not open WhatsApp conversation",
+        description:
+          err instanceof Error
+            ? err.message
+            : "Unexpected error opening conversation.",
+      });
+    } finally {
+      setOpeningWhatsApp(false);
+    }
   }
 
   return (
@@ -122,11 +142,16 @@ export function ContactDetailsDrawer({
             </Button>
             <Button
               size="sm"
+              disabled={openingWhatsApp}
               onClick={handleOpenWhatsApp}
               className="gap-1.5 text-xs"
             >
-              <MessageSquare className="h-3.5 w-3.5" />
-              <span>Open WhatsApp</span>
+              {openingWhatsApp ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <MessageSquare className="h-3.5 w-3.5" />
+              )}
+              <span>{openingWhatsApp ? "Opening..." : "Open WhatsApp"}</span>
             </Button>
           </div>
         </div>

@@ -225,6 +225,23 @@ import {
   verifyRazorpayWebhookSignature,
   verifyStripeWebhookSignature,
 } from "../server/integrations/payments";
+import { NextRequest } from "next/server";
+import {
+  handleWhatsAppTestPost,
+  redactWhatsAppSecrets,
+} from "../server/integrations/whatsapp/services/whatsapp-test.service";
+import {
+  resolveAccountCredentials,
+  resolveWebhookTargetAccount,
+} from "../server/integrations/whatsapp";
+import { resolveEffectiveOutboundAccountId } from "../server/queue/processors";
+import {
+  connectConfiguredTestAccountForSession,
+  createWhatsAppAccountForSession,
+  updateWhatsAppAccountForSession,
+} from "../features/whatsapp-accounts/services/whatsapp-account.server.service";
+import { crmActions, hydrateCrmStoreFromServer } from "../lib/crm-store";
+import type { AuthSessionContext } from "../lib/auth";
 
 const TEST_AES_KEY =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -2863,10 +2880,611 @@ test("Phase 12 Production Infrastructure: runtime env validation, secret checks,
   const sanitized = sanitizeLogMeta({
     authorization: "Bearer cf_live_secret123",
     accessToken: "EAAB_super_secret",
-    msg: "Failed connecting to postgres://admin:superpass@db.prisma.io:5432/postgres using cf_live_abc123",
+    msg: "Failed connecting to postgres://admin:superpass@db.prisma.io:5432/postgres using cf_live_abc123 and EAAAbCdEfGhIjKlMnOpQrStUvWxYz",
   }) as Record<string, string>;
   assert.equal(sanitized.authorization, "[REDACTED]");
   assert.equal(sanitized.accessToken, "[REDACTED]");
   assert.equal(sanitized.msg.includes("superpass"), false);
   assert.equal(sanitized.msg.includes("cf_live_abc123"), false);
+  assert.equal(sanitized.msg.includes("EAAAbCdEfGhIjKlMnOpQrStUvWxYz"), false);
+});
+
+function buildMockSessionCtx(
+  overrides?: Partial<AuthSessionContext>
+): AuthSessionContext {
+  const adminRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+  return {
+    sessionId: "sess-test-1",
+    userId: "user-test-1",
+    userName: "Admin User",
+    userEmail: "admin@arthovista.example",
+    organizationId: "org-arthovista-test",
+    organizationName: "ArthoVista",
+    organizationSlug: "arthovista-mxn1xxey",
+    workspaceId: "ws-1",
+    workspaceName: "Main Workspace",
+    memberId: "mem-1",
+    roleIds: ["role-admin"],
+    roleNames: ["ADMIN"],
+    permissions: [...adminRole.permissions],
+    memberships: [],
+    ipAddress: "127.0.0.1",
+    userAgent: "node-test",
+    ...overrides,
+  };
+}
+
+test("WhatsApp Phase 1.1: /api/whatsapp/test enforces auth, RBAC, rate limiting, validation, and log redaction", async () => {
+  const makeReq = (body: Record<string, unknown>) =>
+    new NextRequest("http://localhost:3000/api/whatsapp/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  const envStub = () => ({
+    apiVersion: "v27.0",
+    accessToken: "EAAB_FAKE_TEST_TOKEN_DO_NOT_LOG",
+    phoneNumberId: "1513317695204863",
+  });
+
+  // 1. Unauthenticated request rejected with 401 and fetch never called
+  let fetchCalled = false;
+  const unauthRes = await handleWhatsAppTestPost(
+    makeReq({ to: "918445646300" }),
+    {
+      getSessionContext: async () => null,
+      getEnv: envStub,
+      fetch: (async () => {
+        fetchCalled = true;
+        return new Response("{}");
+      }) as typeof fetch,
+    }
+  );
+  assert.equal(unauthRes.status, 401);
+  assert.equal(fetchCalled, false);
+
+  // 2. RBAC rejection for AGENT / ANALYST lacking whatsapp.manage
+  const agentRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "AGENT")!;
+  const forbiddenRes = await handleWhatsAppTestPost(
+    makeReq({ to: "918445646300" }),
+    {
+      getSessionContext: async () => ({
+        userId: "u-agent",
+        organizationId: "org-1",
+        roleNames: ["AGENT"],
+        permissions: [...agentRole.permissions],
+      }),
+      getEnv: envStub,
+    }
+  );
+  assert.equal(forbiddenRes.status, 403);
+
+  // 3. Distributed rate limiting enforces 429 with Retry-After
+  const adminRole = DEFAULT_ROLE_DEFINITIONS.find((r) => r.name === "ADMIN")!;
+  const rateLimitedRes = await handleWhatsAppTestPost(
+    makeReq({ to: "918445646300" }),
+    {
+      getSessionContext: async () => ({
+        userId: "u-admin",
+        organizationId: "org-1",
+        roleNames: ["ADMIN"],
+        permissions: [...adminRole.permissions],
+      }),
+      checkRateLimit: async () => ({
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds: 42,
+      }),
+      getEnv: envStub,
+    }
+  );
+  assert.equal(rateLimitedRes.status, 429);
+  assert.equal(rateLimitedRes.headers.get("Retry-After"), "42");
+
+  // 4. Rejects invalid recipient and preserves working test delivery + redacts secrets from errors/logs
+  const badRecipientRes = await handleWhatsAppTestPost(
+    makeReq({ to: "not-a-phone" }),
+    {
+      getSessionContext: async () => ({
+        userId: "u-admin",
+        organizationId: "org-1",
+        roleNames: ["ADMIN"],
+        permissions: [...adminRole.permissions],
+      }),
+      checkRateLimit: async () => ({
+        allowed: true,
+        remaining: 9,
+        retryAfterSeconds: 0,
+      }),
+      getEnv: envStub,
+    }
+  );
+  assert.equal(badRecipientRes.status, 400);
+
+  const capturedLogs: Array<Record<string, unknown>> = [];
+  const okRes = await handleWhatsAppTestPost(
+    makeReq({
+      to: "+91 84456 46300",
+      type: "template",
+      templateName: "hello_world",
+      languageCode: "en_US",
+    }),
+    {
+      getSessionContext: async () => ({
+        userId: "u-admin",
+        organizationId: "org-1",
+        roleNames: ["ADMIN"],
+        permissions: [...adminRole.permissions],
+      }),
+      checkRateLimit: async () => ({
+        allowed: true,
+        remaining: 9,
+        retryAfterSeconds: 0,
+      }),
+      getEnv: envStub,
+      log: (_lvl, event, meta) => {
+        capturedLogs.push({ event, ...meta });
+      },
+      fetch: (async () =>
+        new Response(
+          JSON.stringify({
+            messaging_product: "whatsapp",
+            messages: [{ id: "wamid.TEST_123" }],
+          }),
+          { status: 200 }
+        )) as typeof fetch,
+    }
+  );
+  assert.equal(okRes.status, 200);
+  const okJson = (await okRes.json()) as { messages?: Array<{ id: string }> };
+  assert.equal(okJson.messages?.[0]?.id, "wamid.TEST_123");
+  assert.equal(
+    JSON.stringify(capturedLogs).includes("EAAB_FAKE_TEST_TOKEN_DO_NOT_LOG"),
+    false
+  );
+
+  // 5. Redaction strips access tokens in error messages
+  const redacted = redactWhatsAppSecrets(
+    "Bearer EAAB_FAKE_TEST_TOKEN_DO_NOT_LOG failed?access_token=abc123",
+    ["EAAB_FAKE_TEST_TOKEN_DO_NOT_LOG"]
+  );
+  assert.equal(redacted.includes("EAAB_FAKE_TEST_TOKEN_DO_NOT_LOG"), false);
+  assert.equal(redacted.includes("abc123"), false);
+
+  // 6. Non-2xx Meta error logs capture code, error_subcode, message, and fbtrace_id safely without tokens or full phone numbers
+  const errorLogs: Array<{ level: string; event: string; meta?: Record<string, unknown> }> = [];
+  const errRes = await handleWhatsAppTestPost(
+    makeReq({
+      to: "+91 98765 43210",
+      type: "template",
+      templateName: "hello_world",
+      languageCode: "en_US",
+    }),
+    {
+      getSessionContext: async () => ({
+        userId: "u-admin",
+        organizationId: "org-1",
+        roleNames: ["ADMIN"],
+        permissions: [...adminRole.permissions],
+      }),
+      checkRateLimit: async () => ({
+        allowed: true,
+        remaining: 9,
+        retryAfterSeconds: 0,
+      }),
+      getEnv: envStub,
+      log: (level, event, meta) => {
+        errorLogs.push({ level, event, meta });
+      },
+      fetch: (async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "(#131030) Recipient +919876543210 not in allowed list for Bearer EAAB_FAKE_TEST_TOKEN_DO_NOT_LOG",
+              type: "OAuthException",
+              code: 131030,
+              error_subcode: 2494010,
+              fbtrace_id: "TRACE_META_ERR_001",
+            },
+          }),
+          { status: 400 }
+        )) as typeof fetch,
+    }
+  );
+  assert.equal(errRes.status, 400);
+  const errJson = (await errRes.json()) as {
+    error?: {
+      code?: number;
+      error_subcode?: number;
+      fbtrace_id?: string;
+      message?: string;
+      type?: string;
+    };
+  };
+  assert.equal(errJson.error?.code, 131030);
+  assert.equal(errJson.error?.error_subcode, 2494010);
+  assert.equal(errJson.error?.fbtrace_id, "TRACE_META_ERR_001");
+  assert.equal(errJson.error?.type, "OAuthException");
+
+  const warnLog = errorLogs.find((l) => l.event === "whatsapp.test.response");
+  assert.ok(warnLog);
+  assert.equal(warnLog.level, "warn");
+  assert.equal(warnLog.meta?.status, 400);
+  assert.equal(warnLog.meta?.errorCode, 131030);
+  assert.equal(warnLog.meta?.errorSubcode, 2494010);
+  assert.equal(warnLog.meta?.fbtraceId, "TRACE_META_ERR_001");
+  assert.equal(warnLog.meta?.to, "********3210");
+  assert.equal(
+    String(warnLog.meta?.errorMessage).includes("(#131030)"),
+    true
+  );
+  const serializedLog = JSON.stringify(warnLog);
+  assert.equal(serializedLog.includes("EAAB_FAKE_TEST_TOKEN_DO_NOT_LOG"), false);
+  assert.equal(serializedLog.includes("919876543210"), false);
+});
+
+test("WhatsApp Phase 1.2: account creation prevents duplicates and update succeeds without quota enforcement", async () => {
+  const ctx = buildMockSessionCtx();
+
+  // 1. Duplicate WABA creation is rejected
+  await assert.rejects(
+    () =>
+      createWhatsAppAccountForSession(
+        ctx,
+        {
+          portfolioId: "1773343420468885",
+          wabaId: "1093089743753798",
+          businessName: "ArthoVista",
+          countryCode: "+91",
+          phoneNumber: "8445646300",
+          displayName: "ArthoVista",
+          phoneNumberId: "1513317695204863",
+          validateOnCreate: false,
+        },
+        {
+          findByWabaInOrg: async () => ({
+            id: "wa-existing",
+            businessName: "ArthoVista",
+            businessPortfolioId: "1773343420468885",
+            wabaId: "1093089743753798",
+          }),
+        }
+      ),
+    /already registered/i
+  );
+
+  // 2. Updating/disconnecting/rotating token succeeds without running creation quota check
+  let updatePersisted = false;
+  const previousKey = process.env.ENCRYPTION_KEY;
+  process.env.ENCRYPTION_KEY = TEST_AES_KEY;
+  try {
+    const updated = await updateWhatsAppAccountForSession(
+      ctx,
+      {
+        id: "wa-existing",
+        businessName: "ArthoVista Updated",
+        accessToken: "EAAB_ROTATED_TEST_TOKEN",
+        status: "DISCONNECTED",
+      },
+      {
+        findExisting: async () => ({
+          id: "wa-existing",
+          businessName: "ArthoVista",
+          status: "CONNECTED",
+          phoneNumbers: [{ id: "ph-1" }],
+        }),
+        persistUpdate: async (params) => {
+          updatePersisted = true;
+          assert.equal(params.businessName, "ArthoVista Updated");
+          assert.equal(params.status, "DISCONNECTED");
+          assert.ok(params.encryptedToken);
+          assert.notEqual(params.encryptedToken, "EAAB_ROTATED_TEST_TOKEN");
+          assert.equal(
+            decryptSecret(params.encryptedToken!),
+            "EAAB_ROTATED_TEST_TOKEN"
+          );
+        },
+        recordAudit: async () => {},
+      }
+    );
+    assert.equal(updated.id, "wa-existing");
+    assert.equal(updatePersisted, true);
+  } finally {
+    if (previousKey === undefined) delete process.env.ENCRYPTION_KEY;
+    else process.env.ENCRYPTION_KEY = previousKey;
+  }
+});
+
+test("WhatsApp Phase 1.3: Contacts to Inbox persists server UUID conversation instead of fake local IDs", async () => {
+  const realUuid = "912a34b5-6c7d-4e8f-9a0b-1234567890ab";
+
+  hydrateCrmStoreFromServer(null, true);
+  try {
+    // 1. Sync client-only helper refuses fake creation in DB-backed mode
+    assert.throws(
+      () => crmActions.openOrCreateConversationForContact("contact-no-thread"),
+      /Database-backed workspaces must await/i
+    );
+
+    // 2. Server-backed helper awaits server action and returns persisted UUID
+    const resolvedId = await crmActions.openOrCreateServerConversationForContact(
+      "contact-1",
+      async ({ contactId }) => {
+        assert.equal(contactId, "contact-1");
+        return { success: true, data: { id: realUuid } };
+      }
+    );
+    assert.equal(resolvedId, realUuid);
+
+    // 3. Server error propagates cleanly without navigating
+    await assert.rejects(
+      () =>
+        crmActions.openOrCreateServerConversationForContact(
+          "contact-missing",
+          async () => ({
+            success: false,
+            error: "Contact not found in active workspace.",
+          })
+        ),
+      /Contact not found in active workspace/i
+    );
+  } finally {
+    hydrateCrmStoreFromServer(null, false);
+  }
+});
+
+test("WhatsApp Phase 1.5: Webhook organization resolution routes strictly via DB records and never falls back to connectflow-dev", async () => {
+  // 1. Matched phone number resolves owning org cleanly
+  const matched = await resolveWebhookTargetAccount(
+    {
+      wabaId: "1093089743753798",
+      phoneNumberId: "1513317695204863",
+    },
+    {
+      findPhoneNumberByMetaId: async () => ({
+        whatsappAccount: {
+          id: "wa-artho-1",
+          organizationId: "arthovista-mxn1xxey",
+          wabaId: "1093089743753798",
+          status: "CONNECTED",
+        },
+      }),
+      findAccountByWabaId: async () => null,
+    }
+  );
+  assert.deepEqual(matched, {
+    organizationId: "arthovista-mxn1xxey",
+    whatsappAccountId: "wa-artho-1",
+  });
+
+  // 2. Unknown phoneNumberId returns null safely (even if WABA ID exists)
+  const unknownPhone = await resolveWebhookTargetAccount(
+    {
+      wabaId: "1093089743753798",
+      phoneNumberId: "999999999999999",
+    },
+    {
+      findPhoneNumberByMetaId: async () => null,
+      findAccountByWabaId: async () => ({
+        id: "wa-artho-1",
+        organizationId: "arthovista-mxn1xxey",
+        wabaId: "1093089743753798",
+        status: "CONNECTED",
+      }),
+    }
+  );
+  assert.equal(unknownPhone, null);
+
+  // 3. Disconnected account returns null safely
+  const disconnected = await resolveWebhookTargetAccount(
+    {
+      wabaId: "1093089743753798",
+      phoneNumberId: "1513317695204863",
+    },
+    {
+      findPhoneNumberByMetaId: async () => ({
+        whatsappAccount: {
+          id: "wa-artho-1",
+          organizationId: "arthovista-mxn1xxey",
+          wabaId: "1093089743753798",
+          status: "DISCONNECTED",
+        },
+      }),
+      findAccountByWabaId: async () => null,
+    }
+  );
+  assert.equal(disconnected, null);
+});
+
+test("WhatsApp Phase 2 & 2B: .env test account registration enforces ADMIN RBAC, encrypts tokens, prevents duplicates, and resolves outbound credentials", async () => {
+  const previousKey = process.env.ENCRYPTION_KEY;
+  process.env.ENCRYPTION_KEY = TEST_AES_KEY;
+
+  try {
+    const managerRole = DEFAULT_ROLE_DEFINITIONS.find(
+      (r) => r.name === "MANAGER"
+    )!;
+    // 1. Non-ADMIN (even MANAGER) rejected from .env test account registration
+    await assert.rejects(
+      () =>
+        connectConfiguredTestAccountForSession(
+          buildMockSessionCtx({
+            roleNames: ["MANAGER"],
+            permissions: [...managerRole.permissions],
+          })
+        ),
+      /Only workspace ADMIN users/i
+    );
+
+    // 2. ADMIN registration validates via MetaWhatsAppClient, encrypts token, saves records, and never returns secret token
+    let storedEncryptedToken = "";
+    const registered = await connectConfiguredTestAccountForSession(
+      buildMockSessionCtx({ organizationId: "arthovista-mxn1xxey" }),
+      {
+        getEnvStatus: () => ({
+          baseUrl: "https://graph.facebook.com",
+          apiVersion: "v27.0",
+          apiVersionValid: true,
+          hasAccessToken: true,
+          hasAppSecret: true,
+          hasVerifyToken: true,
+          hasBusinessAccountId: true,
+          hasPhoneNumberId: true,
+          defaultCountryCode: "+91",
+          webhookCallbackUrl: "http://localhost:3000/api/webhooks/whatsapp",
+          isConfigured: true,
+          missingVariables: [],
+        }),
+        getTestAccountEnv: () => ({
+          apiVersion: "v27.0",
+          accessToken: "EAAB_TEST_ENV_SECRET_TOKEN_XYZ",
+          wabaId: "1093089743753798",
+          phoneNumberId: "1513317695204863",
+          portfolioId: "1773343420468885",
+          businessName: "ArthoVista Meta Test",
+        }),
+        findByWabaInOrg: async () => null,
+        findByPhoneNumberId: async () => null,
+        createMetaClient: () => ({
+          getPhoneNumberInfo: async () => ({
+            id: "1513317695204863",
+            display_phone_number: "+1 555 019 2834",
+            verified_name: "ArthoVista Test Number",
+            quality_rating: "GREEN",
+          }),
+          getBusinessAccountInfo: async () => ({
+            id: "1093089743753798",
+            name: "ArthoVista Test WABA",
+          }),
+        }),
+        assertQuota: async () => {},
+        createRecord: async (params) => {
+          assert.equal(params.organizationId, "arthovista-mxn1xxey");
+          assert.equal(params.portfolioId, "1773343420468885");
+          assert.equal(params.wabaId, "1093089743753798");
+          assert.equal(params.phoneNumberId, "1513317695204863");
+          assert.ok(params.encryptedAccessToken);
+          assert.notEqual(
+            params.encryptedAccessToken,
+            "EAAB_TEST_ENV_SECRET_TOKEN_XYZ"
+          );
+          storedEncryptedToken = params.encryptedAccessToken!;
+          return {
+            id: "wa-test-created-1",
+            status: "PENDING_SETUP",
+          } as Awaited<
+            ReturnType<
+              typeof import("../features/whatsapp-accounts/repositories/whatsapp-account.repository").createWhatsAppAccountRecord
+            >
+          >;
+        },
+        validateAndSync: async () => ({
+          configured: true,
+          valid: true,
+          status: "CONNECTED",
+          phoneInfo: {
+            id: "1513317695204863",
+            display_phone_number: "+1 555 019 2834",
+            verified_name: "ArthoVista Test Number",
+          },
+        }),
+        recordAudit: async () => {},
+      }
+    );
+
+    assert.equal(registered.id, "wa-test-created-1");
+    assert.equal(registered.status, "CONNECTED");
+    assert.equal(registered.alreadyRegistered, false);
+    assert.equal(
+      JSON.stringify(registered).includes("EAAB_TEST_ENV_SECRET_TOKEN_XYZ"),
+      false
+    );
+    assert.equal(
+      decryptSecret(storedEncryptedToken),
+      "EAAB_TEST_ENV_SECRET_TOKEN_XYZ"
+    );
+
+    // 3. Duplicate registration in same org re-validates existing record without inserting duplicate
+    let createCalledSecondTime = false;
+    const duplicateSafe = await connectConfiguredTestAccountForSession(
+      buildMockSessionCtx({ organizationId: "arthovista-mxn1xxey" }),
+      {
+        getEnvStatus: () => ({
+          baseUrl: "https://graph.facebook.com",
+          apiVersion: "v27.0",
+          apiVersionValid: true,
+          hasAccessToken: true,
+          hasAppSecret: true,
+          hasVerifyToken: true,
+          hasBusinessAccountId: true,
+          hasPhoneNumberId: true,
+          defaultCountryCode: "+91",
+          webhookCallbackUrl: "http://localhost:3000/api/webhooks/whatsapp",
+          isConfigured: true,
+          missingVariables: [],
+        }),
+        getTestAccountEnv: () => ({
+          apiVersion: "v27.0",
+          accessToken: "EAAB_TEST_ENV_SECRET_TOKEN_XYZ",
+          wabaId: "1093089743753798",
+          phoneNumberId: "1513317695204863",
+          portfolioId: "1773343420468885",
+          businessName: "ArthoVista Meta Test",
+        }),
+        findByWabaInOrg: async () => ({
+          id: "wa-test-created-1",
+          businessName: "ArthoVista Test WABA",
+          businessPortfolioId: "1773343420468885",
+          wabaId: "1093089743753798",
+        }),
+        findByPhoneNumberId: async () => null,
+        createRecord: async () => {
+          createCalledSecondTime = true;
+          throw new Error("Should not create duplicate record");
+        },
+        validateAndSync: async () => ({
+          configured: true,
+          valid: true,
+          status: "CONNECTED",
+        }),
+        recordAudit: async () => {},
+      }
+    );
+    assert.equal(duplicateSafe.alreadyRegistered, true);
+    assert.equal(createCalledSecondTime, false);
+
+    // 4. Outbound credential resolution & queue fallback account ID resolution
+    const resolvedCreds = await resolveAccountCredentials(
+      "arthovista-mxn1xxey",
+      "wa-test-created-1",
+      {
+        findAccountById: async () => ({
+          id: "wa-test-created-1",
+          wabaId: "1093089743753798",
+          status: "CONNECTED",
+          phoneNumbers: [{ phoneNumberId: "1513317695204863" }],
+          credentials: [{ encryptedAccessToken: storedEncryptedToken }],
+        }),
+      }
+    );
+    assert.ok(resolvedCreds);
+    assert.equal(resolvedCreds.source, "account_credentials");
+    assert.equal(resolvedCreds.phoneNumberId, "1513317695204863");
+    assert.equal(resolvedCreds.accessToken, "EAAB_TEST_ENV_SECRET_TOKEN_XYZ");
+
+    const queueAccountId = await resolveEffectiveOutboundAccountId(
+      {
+        organizationId: "arthovista-mxn1xxey",
+        messageAccountId: null,
+        conversationAccountId: null,
+      },
+      async () => ({ id: "wa-test-created-1" })
+    );
+    assert.equal(queueAccountId, "wa-test-created-1");
+  } finally {
+    if (previousKey === undefined) delete process.env.ENCRYPTION_KEY;
+    else process.env.ENCRYPTION_KEY = previousKey;
+  }
 });

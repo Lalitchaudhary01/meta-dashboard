@@ -21,6 +21,7 @@ import { resumeCampaignAction } from "@/features/campaigns/actions/resume-campai
 import { startCampaignAction } from "@/features/campaigns/actions/start-campaign.action";
 import { assignConversationAction } from "@/features/conversations/actions/assign-conversation.action";
 import { markConversationReadAction } from "@/features/conversations/actions/mark-conversation-read.action";
+import { openOrCreateConversationAction } from "@/features/inbox/actions/inbox.action";
 import { updateConversationStatusAction } from "@/features/conversations/actions/update-conversation-status.action";
 import { updateIntegrationAction } from "@/features/integrations/actions/integration.action";
 import { sendMessageAction } from "@/features/inbox/actions/message.action";
@@ -784,6 +785,60 @@ export const crmActions = {
   },
 
   // --- Inbox ---
+  upsertServerConversation(contactId: string, conversationId: string): string {
+    const current = loadClientState();
+    const existingById = current.conversations.find((c) => c.id === conversationId);
+    if (existingById) {
+      if (existingById.status === "archived") {
+        commitState((prev) => ({
+          ...prev,
+          conversations: prev.conversations.map((c) =>
+            c.id === conversationId ? { ...c, status: "open" } : c
+          ),
+        }));
+      }
+      return existingById.id;
+    }
+
+    const newConv: Conversation = {
+      id: conversationId,
+      contactId,
+      status: "open",
+      priority: "normal",
+      assignedTo: CURRENT_AGENT,
+      unreadCount: 0,
+      isOnline: false,
+      lastSeenLabel: "Synced",
+      lastCustomerMessageAt: new Date().toISOString(),
+      lastMessagePreview: "Conversation opened",
+      lastMessageTimeLabel: "Just now",
+      messages: [],
+    };
+    commitState((prev) => ({
+      ...prev,
+      conversations: [newConv, ...prev.conversations],
+    }));
+    return conversationId;
+  },
+
+  async openOrCreateServerConversationForContact(
+    contactId: string,
+    actionRunner: (input: {
+      contactId: string;
+    }) => Promise<ActionResult<{ id: string }>> = openOrCreateConversationAction
+  ): Promise<string> {
+    if (!databaseBackedMode) {
+      return crmActions.openOrCreateConversationForContact(contactId);
+    }
+
+    const res = await actionRunner({ contactId });
+    if (!res.success || !res.data?.id) {
+      throw new Error(res.error || "Failed to open WhatsApp conversation.");
+    }
+
+    return crmActions.upsertServerConversation(contactId, res.data.id);
+  },
+
   openOrCreateConversationForContact(contactId: string): string {
     const current = loadClientState();
     const existing = current.conversations.find((c) => c.contactId === contactId);
@@ -797,6 +852,12 @@ export const crmActions = {
         }));
       }
       return existing.id;
+    }
+
+    if (databaseBackedMode) {
+      throw new Error(
+        "Database-backed workspaces must await openOrCreateServerConversationForContact."
+      );
     }
 
     const newId = `conv-${Date.now()}`;

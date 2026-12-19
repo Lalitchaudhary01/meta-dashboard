@@ -27,3 +27,15 @@ export interface WhatsAppAccountsListResponse {
   accounts: WhatsAppAccountWithRuntime[];
   environment: WhatsAppEnvironmentSummary;
 }
+
+export interface ConnectTestAccountResult {
+  id: string;
+  status: string;
+  businessName: string;
+  portfolioId: string;
+  wabaId: string;
+  phoneNumberId: string;
+  displayPhoneNumber: string;
+  alreadyRegistered: boolean;
+  error?: string;
+}

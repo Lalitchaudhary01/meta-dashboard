@@ -5,7 +5,7 @@ import {
   verifySignedSessionCookie,
 } from "@/lib/auth/session-cookie";
 
-const PROTECTED_API_PREFIXES = ["/api/overview"];
+const PROTECTED_API_PREFIXES = ["/api/overview", "/api/whatsapp"];
 
 export function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
@@ -36,6 +36,6 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/dashboard/:path*", "/api/overview/:path*"],
+  matcher: ["/dashboard/:path*", "/api/overview/:path*", "/api/whatsapp/:path*"],
 };
 

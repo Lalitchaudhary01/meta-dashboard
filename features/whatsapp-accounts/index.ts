@@ -5,5 +5,6 @@ export { deleteWhatsAppAccountAction } from "./actions/delete-whatsapp-account.a
 export { getWhatsAppAccountsAction } from "./actions/get-whatsapp-accounts.action";
 export { getWhatsAppAccountByIdAction } from "./actions/get-whatsapp-account-by-id.action";
 export { validateWhatsAppAccountAction } from "./actions/validate-whatsapp-account.action";
+export { connectTestWhatsAppAccountAction } from "./actions/connect-test-account.action";
 export * from "./schemas/whatsapp-account.schema";
 export type * from "./types/whatsapp-account.types";

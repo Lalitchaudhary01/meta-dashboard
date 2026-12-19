@@ -73,9 +73,54 @@ export function verifyMetaWebhookSignature(
   return verifyHmacSha256Signature(rawBody, signatureHeader, secret);
 }
 
+export interface ResolveAccountCredentialsDeps {
+  findAccountById: (
+    organizationId: string,
+    whatsappAccountId: string
+  ) => Promise<{
+    id: string;
+    wabaId: string;
+    status: string;
+    phoneNumbers: Array<{ phoneNumberId: string }>;
+    credentials: Array<{ encryptedAccessToken: string }>;
+  } | null>;
+  findPrimaryConnectedAccount: (organizationId: string) => Promise<{
+    id: string;
+    wabaId: string;
+    status: string;
+    phoneNumbers: Array<{ phoneNumberId: string }>;
+    credentials: Array<{ encryptedAccessToken: string }>;
+  } | null>;
+  decryptSecret: (encrypted: string) => string;
+  getEnvFallback: typeof getEnvFallbackAccountIds;
+}
+
+const defaultResolveCredentialsDeps: ResolveAccountCredentialsDeps = {
+  findAccountById: (organizationId, whatsappAccountId) =>
+    prisma.whatsAppAccount.findFirst({
+      where: { id: whatsappAccountId, organizationId },
+      include: {
+        phoneNumbers: { orderBy: { createdAt: "asc" }, take: 1 },
+        credentials: { orderBy: { lastRotatedAt: "desc" }, take: 1 },
+      },
+    }),
+  findPrimaryConnectedAccount: (organizationId) =>
+    prisma.whatsAppAccount.findFirst({
+      where: { organizationId, status: "CONNECTED" },
+      orderBy: { createdAt: "asc" },
+      include: {
+        phoneNumbers: { orderBy: { createdAt: "asc" }, take: 1 },
+        credentials: { orderBy: { lastRotatedAt: "desc" }, take: 1 },
+      },
+    }),
+  decryptSecret,
+  getEnvFallback: getEnvFallbackAccountIds,
+};
+
 export async function resolveAccountCredentials(
   organizationId: string,
-  whatsappAccountId?: string | null
+  whatsappAccountId?: string | null,
+  depsOverrides?: Partial<ResolveAccountCredentialsDeps>
 ): Promise<{
   whatsappAccountId: string;
   phoneNumberId: string;
@@ -83,22 +128,14 @@ export async function resolveAccountCredentials(
   accessToken: string;
   source: "account_credentials" | "env_fallback";
 } | null> {
+  const deps: ResolveAccountCredentialsDeps = {
+    ...defaultResolveCredentialsDeps,
+    ...depsOverrides,
+  };
+
   const account = whatsappAccountId
-    ? await prisma.whatsAppAccount.findFirst({
-        where: { id: whatsappAccountId, organizationId },
-        include: {
-          phoneNumbers: { orderBy: { createdAt: "asc" }, take: 1 },
-          credentials: { orderBy: { lastRotatedAt: "desc" }, take: 1 },
-        },
-      })
-    : await prisma.whatsAppAccount.findFirst({
-        where: { organizationId, status: "CONNECTED" },
-        orderBy: { createdAt: "asc" },
-        include: {
-          phoneNumbers: { orderBy: { createdAt: "asc" }, take: 1 },
-          credentials: { orderBy: { lastRotatedAt: "desc" }, take: 1 },
-        },
-      });
+    ? await deps.findAccountById(organizationId, whatsappAccountId)
+    : await deps.findPrimaryConnectedAccount(organizationId);
 
   if (account) {
     if (account.status === "DISCONNECTED") {
@@ -112,13 +149,13 @@ export async function resolveAccountCredentials(
         whatsappAccountId: account.id,
         phoneNumberId: phone.phoneNumberId,
         wabaId: account.wabaId,
-        accessToken: decryptSecret(cred.encryptedAccessToken),
+        accessToken: deps.decryptSecret(cred.encryptedAccessToken),
         source: "account_credentials",
       };
     }
 
     // Fallback to environment credentials only for a matching or dev account
-    const envFallback = getEnvFallbackAccountIds();
+    const envFallback = deps.getEnvFallback();
     if (
       envFallback &&
       (!phone || phone.phoneNumberId === envFallback.phoneNumberId)

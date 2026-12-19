@@ -6,12 +6,15 @@ import {
   AlertCircle,
   CheckCircle2,
   Info,
+  Loader2,
   MessageSquare,
   Phone,
   Plus,
   RefreshCw,
+  Send,
   ShieldCheck,
   Smartphone,
+  Terminal,
 } from "lucide-react";
 
 import { WhatsAppAccountDrawer } from "./whatsapp-account-drawer";
@@ -23,8 +26,22 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
 import { useCrmState } from "@/lib/crm-store";
+import { isAdminRoleName } from "@/lib/permissions/rbac";
 import { useToast } from "@/providers/toast-provider";
+import { useWorkspaceSession } from "@/providers/workspace-session-provider";
+import { connectTestWhatsAppAccountAction } from "../actions/connect-test-account.action";
 import { createWhatsAppAccountAction } from "../actions/create-whatsapp-account.action";
 import { deleteWhatsAppAccountAction } from "../actions/delete-whatsapp-account.action";
 import { getWhatsAppAccountsAction } from "../actions/get-whatsapp-accounts.action";
@@ -55,6 +72,8 @@ export function WhatsAppAccountsWorkspace() {
   const router = useRouter();
   const { whatsappAccounts: bootstrapAccounts } = useCrmState();
   const { toast } = useToast();
+  const session = useWorkspaceSession();
+  const isAdmin = isAdminRoleName(session.user?.roleName ?? "");
 
   const [wizardOpen, setWizardOpen] = useState(false);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
@@ -76,6 +95,26 @@ export function WhatsAppAccountsWorkspace() {
     null
   );
   const [loading, setLoading] = useState(false);
+  const [connectingTestEnv, setConnectingTestEnv] = useState(false);
+  const [testConnectFeedback, setTestConnectFeedback] = useState<{
+    tone: "success" | "warning" | "danger";
+    message: string;
+  } | null>(null);
+
+  const [manualTestOpen, setManualTestOpen] = useState(false);
+  const [testRecipient, setTestRecipient] = useState("");
+  const [testType, setTestType] = useState<"template" | "text">("template");
+  const [testTemplateName, setTestTemplateName] = useState("hello_world");
+  const [testLanguageCode, setTestLanguageCode] = useState("en_US");
+  const [testMessageBody, setTestMessageBody] = useState(
+    "Hello! ArthoVista WhatsApp test message."
+  );
+  const [testRecipientConfirmed, setTestRecipientConfirmed] = useState(false);
+  const [sendingManualTest, setSendingManualTest] = useState(false);
+  const [manualTestResult, setManualTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   const loadAccounts = useCallback(async () => {
     setLoading(true);
@@ -162,6 +201,144 @@ export function WhatsAppAccountsWorkspace() {
     router.refresh();
   };
 
+  const handleConnectConfiguredTestAccount = async () => {
+    setConnectingTestEnv(true);
+    setTestConnectFeedback(null);
+    try {
+      const res = await connectTestWhatsAppAccountAction();
+      if (!res.success || !res.data) {
+        const message =
+          res.error ??
+          "Failed to connect configured .env Meta WhatsApp test account.";
+        setTestConnectFeedback({ tone: "danger", message });
+        toast({
+          title: "Test Account Connection Failed",
+          description: message,
+          tone: "danger",
+        });
+        return;
+      }
+
+      setActiveAccountId(res.data.id);
+      if (res.data.status === "CONNECTED") {
+        const desc = res.data.alreadyRegistered
+          ? `Test WABA ${res.data.wabaId} (${res.data.displayPhoneNumber}) was already registered and re-verified.`
+          : `Connected test WABA ${res.data.wabaId} (${res.data.displayPhoneNumber}) with encrypted credentials.`;
+        setTestConnectFeedback({ tone: "success", message: desc });
+        toast({
+          title: res.data.alreadyRegistered
+            ? "Test Account Verified"
+            : "Configured .env Test Account Connected",
+          description: desc,
+          tone: "success",
+        });
+      } else {
+        const desc =
+          res.data.error ?? `Test account status: ${res.data.status}.`;
+        setTestConnectFeedback({ tone: "warning", message: desc });
+        toast({
+          title: `Test Account (${res.data.status})`,
+          description: desc,
+          tone: "warning",
+        });
+      }
+
+      await loadAccounts();
+      router.refresh();
+    } finally {
+      setConnectingTestEnv(false);
+    }
+  };
+
+  const handleSendManualTestMessage = async () => {
+    const cleanedTo = testRecipient.trim().replace(/[\s()-]/g, "");
+    const digitsOnly = cleanedTo.startsWith("+")
+      ? cleanedTo.slice(1)
+      : cleanedTo;
+
+    if (!/^[1-9]\d{9,14}$/.test(digitsOnly)) {
+      setManualTestResult({
+        ok: false,
+        message:
+          "Enter a valid international recipient number (10–15 digits with country code, e.g. 918445646300).",
+      });
+      return;
+    }
+
+    if (!testRecipientConfirmed) {
+      setManualTestResult({
+        ok: false,
+        message: "Please confirm the recipient is verified in Meta test settings.",
+      });
+      return;
+    }
+
+    setSendingManualTest(true);
+    setManualTestResult(null);
+    try {
+      const response = await fetch("/api/whatsapp/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          testType === "template"
+            ? {
+                to: digitsOnly,
+                type: "template",
+                templateName: testTemplateName.trim() || "hello_world",
+                languageCode: testLanguageCode.trim() || "en_US",
+              }
+            : {
+                to: digitsOnly,
+                type: "text",
+                message: testMessageBody.trim(),
+              }
+        ),
+      });
+
+      const data = (await response.json()) as {
+        messages?: Array<{ id?: string }>;
+        error?: string | { message?: string };
+      };
+
+      if (!response.ok) {
+        const errMsg =
+          typeof data.error === "string"
+            ? data.error
+            : data.error?.message ?? "Failed to send manual test message.";
+        setManualTestResult({ ok: false, message: errMsg });
+        toast({
+          title: "Manual Test Failed",
+          description: errMsg,
+          tone: "danger",
+        });
+        return;
+      }
+
+      const wamid = data.messages?.[0]?.id;
+      const okMsg = wamid
+        ? `Dispatched cleanly to Meta Cloud API (wamid: ${wamid}).`
+        : "Dispatched cleanly to Meta Cloud API.";
+      setManualTestResult({ ok: true, message: okMsg });
+      setTestRecipientConfirmed(false);
+      toast({
+        title: "Manual Test Dispatched",
+        description: okMsg,
+        tone: "success",
+      });
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : "Network error calling test API.";
+      setManualTestResult({ ok: false, message: errMsg });
+      toast({
+        title: "Manual Test Error",
+        description: errMsg,
+        tone: "danger",
+      });
+    } finally {
+      setSendingManualTest(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -181,6 +358,20 @@ export function WhatsAppAccountsWorkspace() {
               />
               Refresh Status
             </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!envSummary?.isConfigured && accounts.length === 0}
+              onClick={() => {
+                setManualTestResult(null);
+                setTestRecipientConfirmed(false);
+                setManualTestOpen(true);
+              }}
+            >
+              <Send className="mr-1.5 h-3.5 w-3.5" />
+              Send Test Message
+            </Button>
             <Button type="button" size="sm" onClick={() => setWizardOpen(true)}>
               <Plus className="mr-1.5 h-3.5 w-3.5" />
               Connect WhatsApp
@@ -190,45 +381,82 @@ export function WhatsAppAccountsWorkspace() {
       />
 
       {/* Runtime Environment Configuration Banner */}
-      <div className="flex flex-col gap-2 rounded-xl border border-border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-start gap-3">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-            <Info className="h-4 w-4" />
-          </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="text-xs font-semibold text-foreground">
-                Meta WhatsApp Cloud API Runtime
-              </p>
-              <StatusBadge
-                label={
-                  envSummary?.isConfigured ? "CONFIGURED" : "NOT_CONFIGURED"
-                }
-                tone={envSummary?.isConfigured ? "success" : "warning"}
-                withDot
-              />
-              <Badge variant="outline" className="text-[10px]">
-                {envSummary?.redisConfigured
-                  ? "Redis Queue Ready"
-                  : "Queue Not Configured (Direct Dispatch Mode)"}
-              </Badge>
+      <div className="space-y-3 rounded-xl border border-border bg-card p-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <Info className="h-4 w-4" />
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {envSummary && !envSummary.isConfigured
-                ? `Missing server variables: ${envSummary.missingVariables.join(", ") || "WHATSAPP_API_VERSION, WHATSAPP_ACCESS_TOKEN, WHATSAPP_APP_SECRET, WHATSAPP_VERIFY_TOKEN"}. Add credentials in .env or configure encrypted per-account tokens below.`
-                : `Graph API ${envSummary?.apiVersion ?? "configured"} · Webhook callback: ${envSummary?.webhookCallbackUrl ?? "/api/webhooks/whatsapp"}`}
-            </p>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs font-semibold text-foreground">
+                  Meta WhatsApp Cloud API Runtime
+                </p>
+                <StatusBadge
+                  label={
+                    envSummary?.isConfigured ? "CONFIGURED" : "NOT_CONFIGURED"
+                  }
+                  tone={envSummary?.isConfigured ? "success" : "warning"}
+                  withDot
+                />
+                <Badge variant="outline" className="text-[10px]">
+                  {envSummary?.redisConfigured
+                    ? "Redis Queue Ready"
+                    : "Queue Not Configured (Direct Dispatch Mode)"}
+                </Badge>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {envSummary && !envSummary.isConfigured
+                  ? `Missing server variables: ${envSummary.missingVariables.join(", ") || "WHATSAPP_API_VERSION, WHATSAPP_ACCESS_TOKEN, WHATSAPP_APP_SECRET, WHATSAPP_VERIFY_TOKEN"}. Add credentials in .env or configure encrypted per-account tokens below.`
+                  : `Graph API ${envSummary?.apiVersion ?? "configured"} · Webhook callback: ${envSummary?.webhookCallbackUrl ?? "/api/webhooks/whatsapp"}`}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {isAdmin ? (
+              <Button
+                type="button"
+                size="sm"
+                disabled={connectingTestEnv || !envSummary?.isConfigured}
+                onClick={() => void handleConnectConfiguredTestAccount()}
+                className="shrink-0 gap-1.5"
+              >
+                {connectingTestEnv ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Terminal className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {connectingTestEnv
+                    ? "Connecting..."
+                    : "Connect Configured .env Test Account"}
+                </span>
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="shrink-0"
+              onClick={() => setWizardOpen(true)}
+            >
+              Launch Setup Wizard
+            </Button>
           </div>
         </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="shrink-0"
-          onClick={() => setWizardOpen(true)}
-        >
-          Launch Setup Wizard
-        </Button>
+        {testConnectFeedback ? (
+          <div
+            className={`rounded-lg border px-3 py-2 text-xs ${
+              testConnectFeedback.tone === "success"
+                ? "border-success/30 bg-success/10 text-success"
+                : testConnectFeedback.tone === "warning"
+                  ? "border-warning/30 bg-warning/10 text-warning"
+                  : "border-danger/30 bg-danger/10 text-danger"
+            }`}
+          >
+            {testConnectFeedback.message}
+          </div>
+        ) : null}
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -446,6 +674,168 @@ export function WhatsAppAccountsWorkspace() {
           router.refresh();
         }}
       />
+      <Dialog
+        open={manualTestOpen}
+        onOpenChange={(open) => {
+          if (!sendingManualTest) {
+            setManualTestOpen(open);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Send Manual WhatsApp Test Message</DialogTitle>
+            <DialogDescription>
+              Explicitly dispatch a single test message through the configured
+              Meta Cloud API test sender. No message is sent until you confirm
+              a verified test recipient below.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 text-xs">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="manual-test-recipient"
+                className="font-medium text-foreground"
+              >
+                Verified Test Recipient Phone (with country code)
+              </label>
+              <Input
+                id="manual-test-recipient"
+                value={testRecipient}
+                onChange={(e) => setTestRecipient(e.target.value)}
+                placeholder="e.g. 918445646300"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="manual-test-type"
+                className="font-medium text-foreground"
+              >
+                Message Format
+              </label>
+              <Select
+                id="manual-test-type"
+                value={testType}
+                onChange={(e) =>
+                  setTestType(e.target.value === "text" ? "text" : "template")
+                }
+              >
+                <option value="template">
+                  Approved Test Template (recommended for first message)
+                </option>
+                <option value="text">Free-form Text Message</option>
+              </Select>
+            </div>
+
+            {testType === "template" ? (
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="manual-test-template"
+                    className="font-medium text-foreground"
+                  >
+                    Template Name
+                  </label>
+                  <Input
+                    id="manual-test-template"
+                    value={testTemplateName}
+                    onChange={(e) => setTestTemplateName(e.target.value)}
+                    placeholder="hello_world"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="manual-test-lang"
+                    className="font-medium text-foreground"
+                  >
+                    Language Code
+                  </label>
+                  <Input
+                    id="manual-test-lang"
+                    value={testLanguageCode}
+                    onChange={(e) => setTestLanguageCode(e.target.value)}
+                    placeholder="en_US"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="manual-test-body"
+                  className="font-medium text-foreground"
+                >
+                  Test Message Text
+                </label>
+                <Textarea
+                  id="manual-test-body"
+                  rows={3}
+                  value={testMessageBody}
+                  onChange={(e) => setTestMessageBody(e.target.value)}
+                />
+              </div>
+            )}
+
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border bg-muted/20 p-2.5">
+              <input
+                type="checkbox"
+                checked={testRecipientConfirmed}
+                onChange={(e) => setTestRecipientConfirmed(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary"
+              />
+              <span className="text-[11px] leading-relaxed text-muted-foreground">
+                I confirm this recipient is verified in Meta Developer App test
+                recipients and authorize sending one manual test message.
+              </span>
+            </label>
+
+            {manualTestResult ? (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  manualTestResult.ok
+                    ? "border-success/30 bg-success/10 text-success"
+                    : "border-danger/30 bg-danger/10 text-danger"
+                }`}
+              >
+                {manualTestResult.message}
+              </div>
+            ) : null}
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={sendingManualTest}
+              onClick={() => setManualTestOpen(false)}
+            >
+              Close
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={
+                sendingManualTest ||
+                !testRecipientConfirmed ||
+                !testRecipient.trim()
+              }
+              onClick={() => void handleSendManualTestMessage()}
+              className="gap-1.5"
+            >
+              {sendingManualTest ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {sendingManualTest ? "Sending..." : "Send Manual Test Message"}
+              </span>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

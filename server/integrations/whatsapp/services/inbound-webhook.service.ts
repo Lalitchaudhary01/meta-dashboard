@@ -88,70 +88,115 @@ export function splitCountryAndPhone(
   };
 }
 
-export async function resolveWhatsAppAccountFromWebhook(params: {
-  wabaId: string;
-  phoneNumberId?: string;
-}) {
-  if (params.phoneNumberId) {
-    const phoneMatch = await prisma.whatsAppPhoneNumber.findFirst({
-      where: { phoneNumberId: params.phoneNumberId },
-      include: { whatsappAccount: true },
-    });
-    if (phoneMatch) {
-      return phoneMatch.whatsappAccount;
-    }
-  }
-
-  return prisma.whatsAppAccount.findFirst({
-    where: { wabaId: params.wabaId },
-  });
+export interface WebhookResolutionDeps {
+  findPhoneNumberByMetaId: (phoneNumberId: string) => Promise<{
+    whatsappAccount: {
+      id: string;
+      organizationId: string;
+      wabaId: string;
+      status: string;
+    };
+  } | null>;
+  findAccountByWabaId: (wabaId: string) => Promise<{
+    id: string;
+    organizationId: string;
+    wabaId: string;
+    status: string;
+  } | null>;
 }
 
-/**
- * Resolves the owning organization (and optional WhatsAppAccount) for an incoming
- * webhook entry, falling back to the active workspace organization when the event
- * matches the environment-configured WABA or Phone Number ID before UI onboarding.
- */
-export async function resolveWebhookTargetAccount(params: {
-  wabaId?: string;
-  phoneNumberId?: string;
-}): Promise<{ organizationId: string; whatsappAccountId?: string } | null> {
-  if (params.wabaId || params.phoneNumberId) {
-    const account = await resolveWhatsAppAccountFromWebhook({
-      wabaId: params.wabaId ?? "",
-      phoneNumberId: params.phoneNumberId,
-    });
-    if (account) {
-      return {
-        organizationId: account.organizationId,
-        whatsappAccountId: account.id,
-      };
+const defaultWebhookResolutionDeps: WebhookResolutionDeps = {
+  findPhoneNumberByMetaId: (phoneNumberId) =>
+    prisma.whatsAppPhoneNumber.findFirst({
+      where: { phoneNumberId },
+      include: {
+        whatsappAccount: {
+          select: {
+            id: true,
+            organizationId: true,
+            wabaId: true,
+            status: true,
+          },
+        },
+      },
+    }),
+  findAccountByWabaId: (wabaId) =>
+    prisma.whatsAppAccount.findFirst({
+      where: { wabaId, status: { not: "DISCONNECTED" } },
+      select: {
+        id: true,
+        organizationId: true,
+        wabaId: true,
+        status: true,
+      },
+    }),
+};
+
+export async function resolveWhatsAppAccountFromWebhook(
+  params: {
+    wabaId?: string;
+    phoneNumberId?: string;
+  },
+  depsOverrides?: Partial<WebhookResolutionDeps>
+) {
+  const deps: WebhookResolutionDeps = {
+    ...defaultWebhookResolutionDeps,
+    ...depsOverrides,
+  };
+  const phoneNumberId = params.phoneNumberId?.trim() || undefined;
+  const wabaId = params.wabaId?.trim() || undefined;
+
+  if (phoneNumberId) {
+    const phoneMatch = await deps.findPhoneNumberByMetaId(phoneNumberId);
+    if (!phoneMatch?.whatsappAccount) {
+      return null;
     }
+    if (phoneMatch.whatsappAccount.status === "DISCONNECTED") {
+      return null;
+    }
+    if (wabaId && phoneMatch.whatsappAccount.wabaId !== wabaId) {
+      return null;
+    }
+    return phoneMatch.whatsappAccount;
   }
 
-  const envWabaId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim();
-  const envPhoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
-  const matchesEnvWaba = Boolean(envWabaId && params.wabaId === envWabaId);
-  const matchesEnvPhone = Boolean(
-    envPhoneNumberId && params.phoneNumberId === envPhoneNumberId
-  );
-
-  if (!matchesEnvWaba && !matchesEnvPhone) {
+  if (!wabaId) {
     return null;
   }
 
-  const org =
-    (await prisma.organization.findFirst({
-      where: { slug: "connectflow-dev", status: "ACTIVE" },
-      select: { id: true },
-    })) ??
-    (await prisma.organization.findFirst({
-      where: { status: "ACTIVE" },
-      orderBy: { createdAt: "asc" },
-      select: { id: true },
-    }));
+  const wabaMatch = await deps.findAccountByWabaId(wabaId);
+  if (!wabaMatch || wabaMatch.status === "DISCONNECTED") {
+    return null;
+  }
+  return wabaMatch;
+}
 
-  return org ? { organizationId: org.id } : null;
+/**
+ * Resolves the owning organization and WhatsAppAccount strictly through
+ * registered WhatsAppPhoneNumber / WhatsAppAccount records. Unknown phone
+ * number IDs or unregistered accounts safely return null without cross-tenant
+ * or default-organization fallback.
+ */
+export async function resolveWebhookTargetAccount(
+  params: {
+    wabaId?: string;
+    phoneNumberId?: string;
+  },
+  depsOverrides?: Partial<WebhookResolutionDeps>
+): Promise<{ organizationId: string; whatsappAccountId: string } | null> {
+  if (!params.wabaId && !params.phoneNumberId) {
+    return null;
+  }
+
+  const account = await resolveWhatsAppAccountFromWebhook(params, depsOverrides);
+  if (!account) {
+    return null;
+  }
+
+  return {
+    organizationId: account.organizationId,
+    whatsappAccountId: account.id,
+  };
 }
 
 export async function processInboundWebhookMessage(params: {

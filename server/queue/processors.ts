@@ -112,6 +112,35 @@ export async function recordAndCheckDuplicateWebhookEvent(params: {
  * Atomically claims an outbound QUEUED message -> PROCESSING, invokes Meta Cloud API,
  * and updates real SENT or FAILED state (never assuming delivery).
  */
+export async function resolveEffectiveOutboundAccountId(
+  params: {
+    organizationId: string;
+    messageAccountId?: string | null;
+    conversationAccountId?: string | null;
+  },
+  findOrgFallback: (organizationId: string) => Promise<{ id: string } | null> = async (
+    organizationId
+  ) =>
+    (await prisma.whatsAppAccount.findFirst({
+      where: { organizationId, status: "CONNECTED" },
+      orderBy: { createdAt: "asc" },
+      select: { id: true },
+    })) ??
+    (await prisma.whatsAppAccount.findFirst({
+      where: {
+        organizationId,
+        status: { in: ["PENDING_SETUP", "REQUIRES_ATTENTION"] },
+      },
+      orderBy: { createdAt: "asc" },
+      select: { id: true },
+    }))
+): Promise<string | null> {
+  const direct = params.messageAccountId ?? params.conversationAccountId ?? null;
+  if (direct) return direct;
+  const fallback = await findOrgFallback(params.organizationId);
+  return fallback?.id ?? null;
+}
+
 export async function processOutboundMessageJob(params: {
   messageId: string;
   isFinalAttempt?: boolean;
@@ -148,6 +177,7 @@ export async function processOutboundMessageJob(params: {
       contact: true,
       template: true,
       attachments: true,
+      conversation: { select: { id: true, whatsappAccountId: true } },
       replyTo: { select: { metaMessageId: true } },
     },
   });
@@ -164,7 +194,20 @@ export async function processOutboundMessageJob(params: {
     return { status: "FAILED", error: "Message or contact not found.", retryable: false };
   }
 
-  if (!msg.whatsappAccountId) {
+  const effectiveWhatsappAccountId = await resolveEffectiveOutboundAccountId({
+    organizationId: msg.organizationId,
+    messageAccountId: msg.whatsappAccountId,
+    conversationAccountId: msg.conversation?.whatsappAccountId,
+  });
+
+  if (effectiveWhatsappAccountId && !msg.whatsappAccountId) {
+    await prisma.message.update({
+      where: { id: msg.id },
+      data: { whatsappAccountId: effectiveWhatsappAccountId },
+    });
+  }
+
+  if (!effectiveWhatsappAccountId) {
     const errText =
       "No connected WhatsApp Business Account is linked to this conversation.";
     await prisma.$transaction([
@@ -196,7 +239,7 @@ export async function processOutboundMessageJob(params: {
     };
     delivery = await sendWhatsAppTemplateMessage({
       organizationId: msg.organizationId,
-      whatsappAccountId: msg.whatsappAccountId,
+      whatsappAccountId: effectiveWhatsappAccountId,
       toNormalizedPhone: msg.contact.normalizedPhoneNumber,
       templateName: msg.template.name,
       languageCode: msg.template.language,
@@ -224,7 +267,7 @@ export async function processOutboundMessageJob(params: {
     const mediaUrl = interactive.mediaUrl ?? att?.storageKey;
     delivery = await sendWhatsAppMediaMessage({
       organizationId: msg.organizationId,
-      whatsappAccountId: msg.whatsappAccountId,
+      whatsappAccountId: effectiveWhatsappAccountId,
       toNormalizedPhone: msg.contact.normalizedPhoneNumber,
       mediaType: mediaTypeMap[msg.type],
       mediaUrl: mediaUrl && mediaUrl.startsWith("http") ? mediaUrl : undefined,
@@ -242,7 +285,7 @@ export async function processOutboundMessageJob(params: {
     };
     delivery = await sendWhatsAppLocationMessage({
       organizationId: msg.organizationId,
-      whatsappAccountId: msg.whatsappAccountId,
+      whatsappAccountId: effectiveWhatsappAccountId,
       toNormalizedPhone: msg.contact.normalizedPhoneNumber,
       location: loc,
       replyToMetaMessageId: msg.replyTo?.metaMessageId ?? undefined,
@@ -250,7 +293,7 @@ export async function processOutboundMessageJob(params: {
   } else {
     delivery = await sendWhatsAppTextMessage({
       organizationId: msg.organizationId,
-      whatsappAccountId: msg.whatsappAccountId,
+      whatsappAccountId: effectiveWhatsappAccountId,
       toNormalizedPhone: msg.contact.normalizedPhoneNumber,
       body: msg.content,
       replyToMetaMessageId: msg.replyTo?.metaMessageId ?? undefined,

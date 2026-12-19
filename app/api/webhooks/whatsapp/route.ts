@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { logStructured } from "@/lib/observability/logger";
-import { isDatabaseConfigured, prisma } from "@/lib/prisma";
+import { isDatabaseConfigured } from "@/lib/prisma";
 import {
   enqueueIdempotentJob,
   isRedisConfigured,
@@ -13,55 +13,13 @@ import {
   applyMetaStatusWebhookUpdate,
   getWebhookAppSecret,
   processInboundWebhookMessage,
-  resolveWhatsAppAccountFromWebhook,
+  resolveWebhookTargetAccount,
   verifyMetaWebhookChallenge,
   verifyMetaWebhookSignature,
   type MetaWebhookPayload,
 } from "@/server/integrations/whatsapp";
 
 const SUPPORTED_STATUS_EVENTS = new Set(["sent", "delivered", "read", "failed"]);
-
-async function resolveTargetFromWebhook(params: {
-  wabaId?: string;
-  phoneNumberId?: string;
-}): Promise<{ organizationId: string; whatsappAccountId?: string } | null> {
-  if (params.wabaId || params.phoneNumberId) {
-    const account = await resolveWhatsAppAccountFromWebhook({
-      wabaId: params.wabaId ?? "",
-      phoneNumberId: params.phoneNumberId,
-    });
-    if (account) {
-      return {
-        organizationId: account.organizationId,
-        whatsappAccountId: account.id,
-      };
-    }
-  }
-
-  const envWabaId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim();
-  const envPhoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
-  const matchesEnvWaba = Boolean(envWabaId && params.wabaId === envWabaId);
-  const matchesEnvPhone = Boolean(
-    envPhoneNumberId && params.phoneNumberId === envPhoneNumberId
-  );
-
-  if (!matchesEnvWaba && !matchesEnvPhone) {
-    return null;
-  }
-
-  const org =
-    (await prisma.organization.findFirst({
-      where: { slug: "connectflow-dev", status: "ACTIVE" },
-      select: { id: true },
-    })) ??
-    (await prisma.organization.findFirst({
-      where: { status: "ACTIVE" },
-      orderBy: { createdAt: "asc" },
-      select: { id: true },
-    }));
-
-  return org ? { organizationId: org.id } : null;
-}
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -163,7 +121,7 @@ export async function POST(request: NextRequest) {
       const val = change.value;
       if (!val) continue;
 
-      const target = await resolveTargetFromWebhook({
+      const target = await resolveWebhookTargetAccount({
         wabaId: entry.id,
         phoneNumberId: val.metadata?.phone_number_id,
       });

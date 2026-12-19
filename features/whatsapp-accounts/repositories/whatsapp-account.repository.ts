@@ -121,7 +121,24 @@ export async function findWhatsAppAccountByWabaInOrg(
 ) {
   return prisma.whatsAppAccount.findFirst({
     where: { organizationId, wabaId },
-    select: { id: true },
+    select: { id: true, businessName: true, businessPortfolioId: true, wabaId: true },
+  });
+}
+
+export async function findWhatsAppPhoneNumberByMetaId(phoneNumberId: string) {
+  return prisma.whatsAppPhoneNumber.findFirst({
+    where: { phoneNumberId },
+    include: {
+      whatsappAccount: {
+        select: {
+          id: true,
+          organizationId: true,
+          businessName: true,
+          businessPortfolioId: true,
+          wabaId: true,
+        },
+      },
+    },
   });
 }
 

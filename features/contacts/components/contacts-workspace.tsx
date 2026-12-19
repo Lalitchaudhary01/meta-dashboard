@@ -104,6 +104,9 @@ export function ContactsWorkspace() {
   const [bulkGroupOpen, setBulkGroupOpen] = useState(false);
   const [bulkGroupId, setBulkGroupId] = useState("");
   const [mutating, setMutating] = useState(false);
+  const [openingChatContactId, setOpeningChatContactId] = useState<string | null>(
+    null
+  );
 
   const initialBootstrapPage = useMemo<PaginatedContactsResult>(() => {
     const initialSorted = filterAndSortContacts(
@@ -393,14 +396,35 @@ export function ContactsWorkspace() {
           <Button
             variant="ghost"
             size="icon"
-            onClick={() => {
-              const convId = crmActions.openOrCreateConversationForContact(c.id);
-              router.push(`/dashboard/inbox?conversationId=${convId}`);
+            disabled={openingChatContactId === c.id}
+            onClick={async () => {
+              setOpeningChatContactId(c.id);
+              try {
+                const convId =
+                  await crmActions.openOrCreateServerConversationForContact(c.id);
+                router.push(`/dashboard/inbox?conversationId=${convId}`);
+                router.refresh();
+              } catch (err) {
+                toast({
+                  tone: "danger",
+                  title: "Could not open WhatsApp conversation",
+                  description:
+                    err instanceof Error
+                      ? err.message
+                      : "Unexpected error opening conversation.",
+                });
+              } finally {
+                setOpeningChatContactId(null);
+              }
             }}
             aria-label={`Open WhatsApp chat with ${c.name}`}
             className="h-7 w-7 text-primary"
           >
-            <MessageSquare className="h-3.5 w-3.5" />
+            {openingChatContactId === c.id ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <MessageSquare className="h-3.5 w-3.5" />
+            )}
           </Button>
           <Button
             variant="ghost"

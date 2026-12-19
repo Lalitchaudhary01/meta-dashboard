@@ -24,6 +24,8 @@ const REDACTED_KEYS = new Set([
 function redactStringSecrets(input: string): string {
   return input
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1[REDACTED]")
+    .replace(/\bEAA[A-Za-z0-9]{15,}/g, "[REDACTED]")
+    .replace(/(access_token=)[^&\s]+/gi, "$1[REDACTED]")
     .replace(/(cf_live_|whsec_|sk_live_|sk_test_|rzp_live_|rzp_test_)[A-Za-z0-9_-]+/g, "$1[REDACTED]")
     .replace(/((?:postgres|postgresql|redis|rediss):\/\/)[^@\s]+@/gi, "$1[REDACTED]@");
 }

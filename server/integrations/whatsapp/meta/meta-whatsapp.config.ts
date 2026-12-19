@@ -178,6 +178,15 @@ export function getWebhookAppSecret(): string {
   );
 }
 
+export interface ConfiguredTestAccountEnv {
+  apiVersion: string;
+  accessToken: string;
+  wabaId: string;
+  phoneNumberId: string;
+  portfolioId: string;
+  businessName: string;
+}
+
 export function getEnvFallbackAccountIds(): {
   wabaId: string;
   phoneNumberId: string;
@@ -190,4 +199,23 @@ export function getEnvFallbackAccountIds(): {
     return null;
   }
   return { wabaId, phoneNumberId, accessToken };
+}
+
+export function getConfiguredTestAccountEnv(): ConfiguredTestAccountEnv {
+  return {
+    apiVersion:
+      process.env.WHATSAPP_API_VERSION?.trim() ||
+      process.env.META_GRAPH_API_VERSION?.trim() ||
+      "",
+    accessToken: process.env.WHATSAPP_ACCESS_TOKEN?.trim() || "",
+    wabaId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim() || "",
+    phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || "",
+    portfolioId:
+      process.env.WHATSAPP_BUSINESS_PORTFOLIO_ID?.trim() ||
+      process.env.META_BUSINESS_PORTFOLIO_ID?.trim() ||
+      "1773343420468885",
+    businessName:
+      process.env.WHATSAPP_TEST_BUSINESS_NAME?.trim() ||
+      "ArthoVista Meta Test",
+  };
 }
